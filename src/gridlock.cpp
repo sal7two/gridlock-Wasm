@@ -1861,8 +1861,15 @@ static const char *FS_UI = R"GLSL(
 in vec2 vU; in vec4 vC; out vec4 o; uniform sampler2D uFont; void main(){ float a=vU.x<0.?1.:texture(uFont,vU).r; o=vec4(vC.rgb,vC.a*a); }
 )GLSL";
 
+#ifndef __EMSCRIPTEN__
+static const int gLite = 0;  // how far to go easy on memory: only ever more than 0 in the browser of a phone
+#endif
 struct Prog {
-  GLuint id = 0;
+  GLuint id = 0;  // 0 until it is compiled, which happens at the first use at the latest
+  const char *name = "", *vs = "", *fs = "";
+  std::string defs;
+  bool vsCommon = false, fsCommon = true;
+  void build();
   std::vector<std::pair<std::string, GLint>> loc;
   GLint u(const char *n) {
     for (auto &l : loc)
@@ -1871,7 +1878,10 @@ struct Prog {
     loc.push_back({n, g});
     return g;
   }
-  void use() { glUseProgram(id); }
+  void use() {
+    if (!id) build();
+    glUseProgram(id);
+  }
   void f(const char *n, float a) { glUniform1f(u(n), a); }
   void i(const char *n, int a) { glUniform1i(u(n), a); }
   void v2(const char *n, float a, float b) { glUniform2f(u(n), a, b); }
@@ -1905,18 +1915,17 @@ static GLuint compileStage(GLenum t, const char *name, const char *src, bool com
   }
   return s;
 }
-static Prog makeProg(const char *name, const char *vs, const char *fs, const std::string &defs = "", bool vsCommon = false, bool fsCommon = true) {
-  Prog p;
-  p.id = glCreateProgram();
+void Prog::build() {
+  id = glCreateProgram();
   GLuint a = compileStage(GL_VERTEX_SHADER, name, vs, vsCommon, defs), b = compileStage(GL_FRAGMENT_SHADER, name, fs, fsCommon, defs);
-  glAttachShader(p.id, a);
-  glAttachShader(p.id, b);
-  glLinkProgram(p.id);
+  glAttachShader(id, a);
+  glAttachShader(id, b);
+  glLinkProgram(id);
   GLint ok;
-  glGetProgramiv(p.id, GL_LINK_STATUS, &ok);
+  glGetProgramiv(id, GL_LINK_STATUS, &ok);
   if (!ok) {
     char log[4096];
-    glGetProgramInfoLog(p.id, sizeof log, nullptr, log);
+    glGetProgramInfoLog(id, sizeof log, nullptr, log);
     fprintf(stderr, "link %s failed:\n%s\n", name, log);
 #ifdef __EMSCRIPTEN__
     emscripten_cancel_main_loop();
@@ -1926,18 +1935,27 @@ static Prog makeProg(const char *name, const char *vs, const char *fs, const std
   }
   glDeleteShader(a);
   glDeleteShader(b);
-  GLuint k = glGetUniformBlockIndex(p.id, "Frame");
-  if (k != GL_INVALID_INDEX) glUniformBlockBinding(p.id, k, 0);
-  p.use();
+  GLuint k = glGetUniformBlockIndex(id, "Frame");
+  if (k != GL_INVALID_INDEX) glUniformBlockBinding(id, k, 0);
+  glUseProgram(id);
   static const std::pair<const char *, int> un[] = {{"uNoise", TU_NOISE}, {"uAtlas", TU_ATLAS}, {"uRefl", TU_REFL}, {"uShadow", TU_SHADOW}, {"uWear", TU_WEAR},
                                                     {"uLDat", TU_LDAT},   {"uLIdx", TU_LIDX},   {"uWave", TU_WAVE}, {"uWords", TU_WORDS},   {"uDef", TU_DEF},
                                                     {"uLeaf", TU_LEAF},   {"uMeter", TU_METER}, {"uEnv", TU_ENV},   {"uBrdf", TU_BRDF},     {"uMicro", TU_MICRO},
                                                     {"uEnvRaw", TU_ENVRAW}, {"uTex", TU_A},     {"uZ", TU_B},       {"uDepth", TU_C},       {"uBloom", TU_D},
                                                     {"uSsr", TU_D},       {"uAO", TU_E},        {"uRoof", TU_E},    {"uFont", TU_A}};
   for (auto &q : un) {
-    GLint l = glGetUniformLocation(p.id, q.first);
+    GLint l = glGetUniformLocation(id, q.first);
     if (l >= 0) glUniform1i(l, q.second);
   }
+}
+static Prog declProg(const char *name, const char *vs, const char *fs, const std::string &defs = "", bool vsCommon = false, bool fsCommon = true) {
+  Prog p;
+  p.name = name, p.vs = vs, p.fs = fs, p.defs = defs, p.vsCommon = vsCommon, p.fsCommon = fsCommon;
+  return p;
+}
+static Prog makeProg(const char *name, const char *vs, const char *fs, const std::string &defs = "", bool vsCommon = false, bool fsCommon = true) {
+  Prog p = declProg(name, vs, fs, defs, vsCommon, fsCommon);
+  p.build();
   return p;
 }
 
@@ -2770,37 +2788,60 @@ struct Renderer {
     bulbs.clear();
   }  // farther away lampGlow in the shaders takes over
 
-  void init(const std::function<void(float)> &show) {  // show: told now and then how far it has come, 0 .. 1 of the whole start
+  // The programs are only written down here. compileNext() then compiles them one by one, so that a browser gets to breathe in between, and
+  // a phone leaves the ones it may never need until they are used.
+  std::vector<Prog *> todo;
+  size_t compiled = 0;
+  void declare() {
     static const char *fam[FM_N] = {"P_BASE", "P_GROUND", "P_WALL", "P_RICH", "P_CUT", "P_PANE"};
     for (int f = 0; f < FM_N; f++) {
       std::string d = std::string("#define COLOUR\n#define ") + fam[f] + "\n" + (f == FM_CUT ? LEAF_GLSL : "");
-      scene[f] = makeProg(fam[f], VS_SCENE, FS_SCENE, d);
-      if (f != FM_PANE) low[f] = makeProg(fam[f], VS_SCENE, FS_SCENE, d + "#define LOW\n#define MIRROR\n");
-      show(.1f + .05f * (f + 1));
+      scene[f] = declProg(fam[f], VS_SCENE, FS_SCENE, d);
+      if (f != FM_PANE) low[f] = declProg(fam[f], VS_SCENE, FS_SCENE, d + "#define LOW\n#define MIRROR\n");
     }
-    depth = makeProg("depth", VS_SCENE, "void main(){}", "", false, false);
-    depthCut = makeProg("depth cut-out", VS_SCENE, FS_DEPTH, std::string("#define CUTDEPTH\n") + LEAF_GLSL, false, false);
-    sky = makeProg("sky", VS_FULL, FS_SKY);
-    brdfP = makeProg("brdf lut", VS_FULL, FS_BRDF, "", false, false);
-    envGen = makeProg("env gen", VS_FULL, FS_ENV_GEN);
-    envPref = makeProg("env pref", VS_FULL, FS_ENV_PREF, "", false, false);
-    part = makeProg("particles", VS_PART, FS_PART, "", true);
-    rainP = makeProg("rain", VS_RAIN, FS_RAIN, "", true);
-    linz = makeProg("depth resolve", VS_FULL, FS_LINZ);
-    ssr = makeProg("reflections", VS_FULL, FS_SSR);
-    ssrMix = makeProg("reflection mix", VS_FULL, FS_SSRMIX);
-    air = makeProg("air light", VS_FULL, FS_AIR);
-    copy = makeProg("copy", VS_FULL, FS_COPY);
-    meter = makeProg("exposure meter", VS_FULL, FS_METER);
-    ao = makeProg("ao", VS_FULL, FS_AO);
-    blur = makeProg("blur", VS_FULL, FS_BLUR);
-    down = makeProg("down", VS_FULL, FS_DOWN);
-    up = makeProg("up", VS_FULL, FS_UP);
-    post = makeProg("post", VS_FULL, FS_POST);
+    depth = declProg("depth", VS_SCENE, "void main(){}", "", false, false);
+    depthCut = declProg("depth cut-out", VS_SCENE, FS_DEPTH, std::string("#define CUTDEPTH\n") + LEAF_GLSL, false, false);
+    sky = declProg("sky", VS_FULL, FS_SKY);
+    brdfP = declProg("brdf lut", VS_FULL, FS_BRDF, "", false, false);
+    envGen = declProg("env gen", VS_FULL, FS_ENV_GEN);
+    envPref = declProg("env pref", VS_FULL, FS_ENV_PREF, "", false, false);
+    part = declProg("particles", VS_PART, FS_PART, "", true);
+    rainP = declProg("rain", VS_RAIN, FS_RAIN, "", true);
+    linz = declProg("depth resolve", VS_FULL, FS_LINZ);
+    ssr = declProg("reflections", VS_FULL, FS_SSR);
+    ssrMix = declProg("reflection mix", VS_FULL, FS_SSRMIX);
+    air = declProg("air light", VS_FULL, FS_AIR);
+    copy = declProg("copy", VS_FULL, FS_COPY);
+    meter = declProg("exposure meter", VS_FULL, FS_METER);
+    ao = declProg("ao", VS_FULL, FS_AO);
+    blur = declProg("blur", VS_FULL, FS_BLUR);
+    down = declProg("down", VS_FULL, FS_DOWN);
+    up = declProg("up", VS_FULL, FS_UP);
+    post = declProg("post", VS_FULL, FS_POST);
 #ifdef __EMSCRIPTEN__
-    fxaaP = makeProg("fxaa", VS_FULL, FS_FXAA, "", false, false);
+    fxaaP = declProg("fxaa", VS_FULL, FS_FXAA, "", false, false);
 #endif
-    ui = makeProg("ui", VS_UI, FS_UI, "", false, false);
+    ui = declProg("ui", VS_UI, FS_UI, "", false, false);
+    for (Prog &p : scene) todo.push_back(&p);
+    for (Prog *p : {&depth, &depthCut, &sky, &brdfP, &envGen, &envPref, &part, &linz, &copy, &meter, &blur, &down, &up, &post, &ui}) todo.push_back(p);
+    if (!gLite) {
+      for (int f = 0; f < FM_N; f++)
+        if (f != FM_PANE) todo.push_back(&low[f]);
+      for (Prog *p : {&rainP, &ssr, &ssrMix, &air, &ao}) todo.push_back(p);
+#ifdef __EMSCRIPTEN__
+      todo.push_back(&fxaaP);
+#endif
+    }
+  }
+  bool compileNext() {  // false once there is nothing left
+    if (todo.empty()) declare();
+    if (compiled < todo.size()) todo[compiled++]->use();
+    return compiled < todo.size();
+  }
+
+  void init(const std::function<void(float)> &show) {  // show: told now and then how far it has come, 0 .. 1 of the whole start
+    while (compileNext())
+      if (compiled <= FM_N) show(.1f + .05f * compiled);
     glGenVertexArrays(1, &emptyVao);
 #ifndef __EMSCRIPTEN__
     glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
@@ -4461,9 +4502,6 @@ struct Paint {  // thin drawing helper around a CGContext, y up, pixels
   }
 };
 
-#ifndef __EMSCRIPTEN__
-static const int gLite = 0;  // how far to go easy on memory: only ever more than 0 in the browser of a phone
-#endif
 struct Atlas {  // pages of a texture array. A UV's page is the whole part of its u, so any mesh can use any page
   static const int N = 2048;
   static constexpr size_t BYTES = (size_t)N * N * 4;
@@ -77666,7 +77704,12 @@ static void bootStep() {
       bootStage = 1;
       break;
     case 1:
-      R.init([](float k) { js_on_load_progress(0.14f + k * 0.24f, "COMPILING SHADERS"); });
+      if (R.compileNext()) {  // one each frame
+        js_on_load_progress(0.14f + 0.2f * R.compiled / R.todo.size(), ("COMPILING SHADERS " + std::to_string(R.compiled + 1) + "/" + std::to_string(R.todo.size())).c_str());
+        break;
+      }
+      js_on_load_progress(0.35f, "MIXING LIGHT");
+      R.init([](float) {});
       js_on_load_progress(0.38f, "BAKING TYPEFACES");
       bootStage = 2;
       break;

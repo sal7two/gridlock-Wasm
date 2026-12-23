@@ -1,12 +1,12 @@
-const CACHE_NAME = 'gridlock-v9';
+const CACHE_NAME = 'gridlock-v10';
 const CORE_ASSETS = [
   './',
   './index.html',
   './manifest.json',
   './icon-192.png',
   './icon-512.png',
-  './gridlock.js?v=9',
-  './gridlock.wasm?v=9'
+  './gridlock.js?v=10',
+  './gridlock.wasm?v=10'
 ];
 
 self.addEventListener('install', (event) => {
@@ -34,7 +34,7 @@ self.addEventListener('fetch', (event) => {
   const isNav = event.request.mode === 'navigate' || url.pathname.endsWith('/') || url.pathname.endsWith('/index.html');
   if (isNav) {
     event.respondWith(
-      fetch(event.request)
+      fetch(event.request, { cache: 'no-cache' })  // always ask whether there is a newer page
         .then((res) => {
           if (res && res.ok) {
             const copy = res.clone();

@@ -1480,7 +1480,7 @@
 
       // Phones close a page that uses too much memory, without a word, and Safari then loads it again and again.
       // So each run leaves a note of how far it got. A note that was never closed means the last run was cut short:
-      // the next one goes easier on memory, and after that it waits for a tap.
+      // the page then says so, waits for a tap, and goes easier on memory from there on.
       const RUN_KEY = 'gridlock_run_v1';
       const handheld = coarseQuery.matches || /iPhone|iPad|iPod|Android/.test(navigator.userAgent);
       let run = { open: false, cuts: 0, light: 0, stage: '' };
@@ -1500,12 +1500,13 @@
         markRun('DOWNLOADING ENGINE');
         const s = document.createElement('script');
         s.async = true;
-        s.src = 'gridlock.js?v=9';
+        s.src = 'gridlock.js?v=10';
         s.onerror = function () { showBootError('The game could not be downloaded. Check your connection and reload.'); };
         document.body.appendChild(s);
-        window.setTimeout(function () {  // it has settled
-          if (engineReady) { run.cuts = 0; keepRun(); }
-        }, 120000);
+        let secs = 0;
+        window.setInterval(function () {  // how long it has been going, for the note
+          if (engineReady && run.open) markRun('PLAYING, ' + (secs += 5) + ' SECONDS');
+        }, 5000);
       }
       window.addEventListener('pagehide', function () { run.open = false; keepRun(); });
       window.addEventListener('pageshow', function (ev) { if (ev.persisted) { run.open = true; keepRun(); } });
@@ -2256,7 +2257,7 @@
       window.Module = {
         canvas: canvas,
         locateFile: function (path) {
-          return path + '?v=9';
+          return path + '?v=10';
         },
         setStatus: function (text) {
           if (!text || engineReady) return;
@@ -2295,13 +2296,13 @@
         run.light = 1;
         keepRun();
       }
-      if (handheld && run.cuts >= 2) {
+      if (handheld && run.cuts) {
         const at = run.stage;
-        run.cuts = 1;
+        run.cuts = 0;
         run.open = false;
         keepRun();
         bootStage.textContent = 'STOPPED';
-        document.getElementById('boot-retry-msg').textContent = 'It probably ran out of memory (' + at + '). Closing other tabs and apps can help.';
+        document.getElementById('boot-retry-msg').textContent = 'It may have run out of memory. Closing other tabs and apps can help. Last step: ' + at + ' (version 10).';
         document.getElementById('boot-retry').classList.remove('is-hidden');
         document.getElementById('btn-retry').addEventListener('click', startEngine);
       } else {
