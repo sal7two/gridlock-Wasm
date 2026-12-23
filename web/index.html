@@ -246,6 +246,51 @@
       z-index: 15;
     }
 
+    /* Resting buttons are see-through; they fade further when nobody touches them */
+    #touch-layer {
+      --pad-opacity: 0.7;
+    }
+    #touch-layer[data-look="solid"] {
+      --pad-opacity: 1;
+    }
+    #touch-layer[data-look="faint"] {
+      --pad-opacity: 0.4;
+    }
+
+    #stick-base,
+    .pad-btn {
+      opacity: var(--pad-opacity);
+      transition: opacity 180ms ease-out;
+    }
+
+    .pad-btn.is-dim {
+      opacity: calc(var(--pad-opacity) * 0.55);
+    }
+
+    #stage.is-idle #stick-base,
+    #stage.is-idle .pad-btn {
+      opacity: calc(var(--pad-opacity) * 0.4);
+    }
+
+    #stick-base.is-active,
+    .pad-btn.is-pressed {
+      opacity: 1 !important;
+    }
+
+    /* The top bar gets out of the way too, and leaves entirely while the mouse is captured */
+    #top-rail {
+      transition: opacity 180ms ease-out;
+    }
+
+    #stage.is-idle #top-rail:not(:focus-within) {
+      opacity: 0.35;
+    }
+
+    #stage.is-locked #top-rail {
+      opacity: 0;
+      visibility: hidden;
+    }
+
     /* Left thumb zone: analog stick + sprint / nitro / flip / rear */
     #stick-zone {
       position: absolute;
@@ -804,7 +849,10 @@
     }
 
     @media (prefers-reduced-motion: reduce) {
-      .progress-fill {
+      .progress-fill,
+      .pad-btn,
+      #stick-base,
+      #top-rail {
         transition: none;
       }
     }
@@ -856,6 +904,9 @@
       <button type="button" class="rail-btn is-icon-only" id="btn-audio" aria-label="Toggle sound" aria-pressed="false" title="Sound">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>
       </button>
+      <button type="button" class="rail-btn is-icon-only" id="btn-pad" aria-label="Show touch buttons" aria-pressed="false" title="Touch buttons">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="2" y="7" width="20" height="11" rx="5"/><path d="M7 10.5v4M5 12.5h4M15.5 13.5h.01M18 11.5h.01"/></svg>
+      </button>
       <button type="button" class="rail-btn" id="btn-more" aria-label="Tools, travel and rides" aria-expanded="false" aria-controls="more-menu">
         <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.2"/><circle cx="12" cy="12" r="2.2"/><circle cx="19" cy="12" r="2.2"/></svg>
         <span>Tools</span>
@@ -897,9 +948,21 @@
         </div>
       </div>
       <div>
+        <p class="tool-group-title">Touch Buttons</p>
+        <div class="tool-row" role="group" aria-label="When to show touch buttons">
+          <button type="button" class="rail-btn" data-pad="auto" aria-pressed="false">Auto</button>
+          <button type="button" class="rail-btn" data-pad="on" aria-pressed="false">Always</button>
+          <button type="button" class="rail-btn" data-pad="off" aria-pressed="false">Hidden</button>
+        </div>
+        <div class="tool-row" role="group" aria-label="How solid touch buttons look" style="margin-top: 6px">
+          <button type="button" class="rail-btn" data-look="solid" aria-pressed="false">Solid</button>
+          <button type="button" class="rail-btn" data-look="soft" aria-pressed="false">Soft</button>
+          <button type="button" class="rail-btn" data-look="faint" aria-pressed="false">Faint</button>
+        </div>
+      </div>
+      <div>
         <p class="tool-group-title">View and Controls</p>
         <div class="tool-row">
-          <button type="button" class="rail-btn" id="btn-touch" aria-pressed="false">Touch Pad</button>
           <button type="button" class="rail-btn" id="btn-cam">Camera</button>
           <button type="button" class="rail-btn" id="btn-radio">Radio</button>
           <button type="button" class="rail-btn" id="btn-help">Controls</button>
@@ -993,6 +1056,7 @@
             <ul class="help-list">
               <li><span>Move or steer</span><span class="kbd">Left stick</span></li>
               <li><span>Look around</span><span class="kbd">Drag open screen</span></li>
+              <li><span>Hide or show buttons</span><span class="kbd">Gamepad icon, top bar</span></li>
               <li><span>Nitro boost</span><span class="kbd">Nitro button / Shift</span></li>
               <li><span>Fast travel and rides</span><span class="kbd">Tools drawer</span></li>
             </ul>
@@ -1088,7 +1152,7 @@
       const dailyBadge = document.getElementById('daily-badge');
       const btnAudio = document.getElementById('btn-audio');
       const btnMore = document.getElementById('btn-more');
-      const btnTouch = document.getElementById('btn-touch');
+      const btnPad = document.getElementById('btn-pad');
       const btnCam = document.getElementById('btn-cam');
       const btnRadio = document.getElementById('btn-radio');
       const btnHelp = document.getElementById('btn-help');
@@ -1137,7 +1201,20 @@
 
       const coarseQuery = window.matchMedia('(pointer: coarse)');
       let engineReady = false;
-      let touchEnabled = coarseQuery.matches || navigator.maxTouchPoints > 0;
+      const touchDevice = coarseQuery.matches || navigator.maxTouchPoints > 0;
+      const UI_KEY = 'gridlock_ui_v1';
+      const IDLE_MS = 4000;
+      let padMode = 'auto';                   // auto: follow whatever the player used last
+      let padLook = 'soft';
+      let usingTouch = coarseQuery.matches;   // the last input was a finger, not a key or a mouse
+      let touchEnabled = usingTouch;
+      let lastTouchAt = 0;
+      const padReleases = new Map();          // button -> lets go of it, so a hidden button is never stuck down
+      try {
+        const ui = JSON.parse(localStorage.getItem(UI_KEY) || '{}') || {};
+        if (['auto', 'on', 'off'].includes(ui.pad)) padMode = ui.pad;
+        if (['solid', 'soft', 'faint'].includes(ui.look)) padLook = ui.look;
+      } catch (_) {}
       let lastState = -1;
       let currentGameMode = 0;
       let currentHeroMode = 0;
@@ -1177,9 +1254,16 @@
         { id: 'saher', title: 'Saher Rebel', desc: 'Trigger 2 Saher speed trap flashes.', stat: 8, goal: 2, unit: 'flashes', reward: 600 }
       ];
 
-      function todayKey() {
-        const d = new Date();
+      function dayKey(d) {
         return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+      }
+
+      function todayKey() { return dayKey(new Date()); }
+
+      function yesterdayKey() {
+        const d = new Date();
+        d.setDate(d.getDate() - 1);
+        return dayKey(d);
       }
 
       function pickDailyContracts(dayStr) {
@@ -1208,14 +1292,13 @@
         let saved = null;
         try { saved = JSON.parse(localStorage.getItem(DAILY_KEY) || 'null'); } catch (_) {}
         if (!saved || saved.day !== today) {
-          const prevStreak = saved && saved.streak ? saved.streak : 0;
-          const prevDone = saved && saved.jackpot ? true : false;
+          const kept = saved && saved.jackpot && saved.day === yesterdayKey();
           dailyState = {
             day: today,
             done: {},
             progress: {},
             jackpot: false,
-            streak: prevDone ? prevStreak : prevStreak
+            streak: kept ? (saved.streak || 0) : 0
           };
           saveDaily();
         } else {
@@ -1414,7 +1497,7 @@
         const h = Math.max(240, Math.round(rect.height * dpr));
         Module._wasm_resize(w, h);
         if (Module._wasm_set_mobile) {
-          Module._wasm_set_mobile(touchEnabled || rect.width <= 900 ? 1 : 0);
+          Module._wasm_set_mobile(touchDevice || rect.width <= 900 ? 1 : 0);
         }
       }
 
@@ -1530,20 +1613,72 @@
         updateAudioButton();
       });
 
+      function releasePads() {
+        padReleases.forEach(function (release) { release(); });
+        resetStick(null);
+      }
+
       function syncTouchToggleUI() {
-        btnTouch.setAttribute('aria-pressed', touchEnabled ? 'true' : 'false');
+        touchEnabled = padMode === 'on' || (padMode === 'auto' && usingTouch);
+        if (!touchEnabled) releasePads();
+        btnPad.setAttribute('aria-pressed', touchEnabled ? 'true' : 'false');
+        btnPad.setAttribute('aria-label', touchEnabled ? 'Hide touch buttons' : 'Show touch buttons');
+        touchLayer.setAttribute('data-look', padLook);
+        document.querySelectorAll('button[data-pad]').forEach(function (b) {
+          b.setAttribute('aria-pressed', b.getAttribute('data-pad') === padMode ? 'true' : 'false');
+        });
+        document.querySelectorAll('button[data-look]').forEach(function (b) {
+          b.setAttribute('aria-pressed', b.getAttribute('data-look') === padLook ? 'true' : 'false');
+        });
+        // The game's own HUD keeps its phone layout for a finger, even with the buttons hidden
         if (engineReady && Module._wasm_set_touch_ui) {
-          Module._wasm_set_touch_ui(touchEnabled ? 1 : 0);
+          Module._wasm_set_touch_ui(touchEnabled || usingTouch ? 1 : 0);
         }
         refreshOverlayVisibility();
       }
 
-      btnTouch.addEventListener('click', function () {
-        touchEnabled = !touchEnabled;
-        if (!touchEnabled && Module._wasm_stick) Module._wasm_stick(0, 0, 0);
+      function setPads(mode, look) {
+        padMode = mode;
+        padLook = look;
+        try { localStorage.setItem(UI_KEY, JSON.stringify({ pad: padMode, look: padLook })); } catch (_) {}
+        lastTouchAt = performance.now();
         syncTouchToggleUI();
-        setMoreOpen(false);
+      }
+
+      function noteInput(isTouch) {
+        if (isTouch) lastTouchAt = performance.now();
+        if (usingTouch === isTouch) return;
+        usingTouch = isTouch;
+        syncTouchToggleUI();
+      }
+
+      btnPad.addEventListener('click', function () {
+        if (touchEnabled) setPads('off', padLook);
+        else setPads(usingTouch ? 'auto' : 'on', padLook);
       });
+      document.querySelectorAll('button[data-pad]').forEach(function (b) {
+        b.addEventListener('click', function () { setPads(b.getAttribute('data-pad'), padLook); });
+      });
+      document.querySelectorAll('button[data-look]').forEach(function (b) {
+        b.addEventListener('click', function () { setPads(padMode, b.getAttribute('data-look')); });
+      });
+
+      // Capture phase: these run before the buttons and the canvas swallow the event
+      window.addEventListener('pointerdown', function (ev) {
+        if (ev.pointerType === 'touch') noteInput(true);
+        else if (ev.pointerType === 'mouse' && ev.target === canvas) noteInput(false);
+      }, true);
+      window.addEventListener('pointermove', function (ev) {
+        if (ev.pointerType === 'touch') lastTouchAt = performance.now();
+      }, { capture: true, passive: true });
+
+      function updateIdle() {
+        const held = stickPointer !== null || touchLayer.querySelector('.is-pressed') !== null;
+        if (held) lastTouchAt = performance.now();
+        const idle = currentGameMode === 1 && !moreOpen && !helpOpen && !dailyOpen &&
+          performance.now() - lastTouchAt > IDLE_MS;
+        stage.classList.toggle('is-idle', idle);
+      }
 
       btnHelp.addEventListener('click', function () { setHelpOpen(!helpOpen); });
       btnHelpClose.addEventListener('click', function () { setHelpOpen(false); });
@@ -1628,21 +1763,19 @@
           btn.classList.add('is-pressed');
           setKey(keyCode, true, 1);
         });
-        function release(ev) {
-          if (activePointer === null || ev.pointerId !== activePointer) return;
+        function letGo() {
+          if (activePointer === null) return;
           activePointer = null;
           btn.classList.remove('is-pressed');
           setKey(keyCode, false, 1);
         }
+        function release(ev) {
+          if (ev.pointerId === activePointer) letGo();
+        }
+        padReleases.set(btn, letGo);
         btn.addEventListener('pointerup', release);
         btn.addEventListener('pointercancel', release);
-        btn.addEventListener('lostpointercapture', function () {
-          if (activePointer !== null) {
-            activePointer = null;
-            btn.classList.remove('is-pressed');
-            setKey(keyCode, false, 1);
-          }
-        });
+        btn.addEventListener('lostpointercapture', release);
       });
 
       // Virtual Left Analog Thumbstick
@@ -1699,12 +1832,7 @@
 
       stickBase.addEventListener('pointerup', resetStick);
       stickBase.addEventListener('pointercancel', resetStick);
-      stickBase.addEventListener('lostpointercapture', function () {
-        stickPointer = null;
-        stickBase.classList.remove('is-active');
-        stickKnob.style.transform = 'translate3d(0,0,0)';
-        if (engineReady && Module._wasm_stick) Module._wasm_stick(0, 0, 0);
-      });
+      stickBase.addEventListener('lostpointercapture', resetStick);
 
       // Canvas Pointer & Multi-Touch (Menu tap/drag, Map pan/pinch, Camera look, Desktop Pointer Lock)
       const activeCanvasTouches = new Map();
@@ -1875,6 +2003,7 @@
         if (ev.metaKey) return;
         ev.preventDefault();
         if (ev.repeat) return;
+        noteInput(false);
         initAudio();
         setKey(k, true, 0);
       });
@@ -1887,6 +2016,7 @@
       });
 
       document.addEventListener('pointerlockchange', function () {
+        stage.classList.toggle('is-locked', document.pointerLockElement === canvas);
         if (document.pointerLockElement !== canvas && engineReady && Module._wasm_release_all) {
           Module._wasm_release_all();
         }
@@ -1894,13 +2024,14 @@
 
       window.addEventListener('blur', function () {
         if (engineReady && Module._wasm_release_all) Module._wasm_release_all();
-        resetStick(null);
+        releasePads();
         lookPointerId = null;
       });
 
       // Context-aware touch HUD updater
       function showEl(el, visible) {
         el.classList.toggle('is-hidden', !visible);
+        if (!visible && padReleases.has(el)) padReleases.get(el)();
       }
 
       function refreshOverlayVisibility() {
@@ -1908,6 +2039,7 @@
         const playing = (currentGameMode === 1);
         const replay = (currentGameMode === 2);
 
+        if (!playing) releasePads();
         showEl(touchLayer, touchEnabled && playing);
 
         const showCtx = currentInChart || replay;
@@ -1959,6 +2091,8 @@
         // Top action row
         padEnter.textContent = driving ? 'Exit' : 'Enter';
         padEnter.classList.toggle('is-context', !driving && nearVeh);
+        // Dimmed, not hidden, on foot: one job uses Enter away from the player's own vehicle
+        padEnter.classList.toggle('is-dim', !driving && !nearVeh);
         showEl(padEnter, driving || nearVeh || hMode === 0);
         padBoard.textContent = onBoard ? 'Off' : 'Board';
         showEl(padBoard, !driving && (hasBoard || onBoard));
@@ -2001,6 +2135,7 @@
             lastState = s;
             applyGameState(s);
           }
+          updateIdle();
         }, 70);
         window.setInterval(updateDailyFromEngine, 850);
       }
