@@ -1,0 +1,25 @@
+{
+  "name": "GRIDLOCK '02",
+  "short_name": "GRIDLOCK '02",
+  "description": "Open-world Manhattan and Al-Tahlia Saudi Drift District sandbox in WebAssembly and WebGL2.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "fullscreen",
+  "orientation": "any",
+  "background_color": "#0f0d13",
+  "theme_color": "#0f0d13",
+  "icons": [
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

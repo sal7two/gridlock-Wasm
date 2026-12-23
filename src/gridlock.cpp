@@ -34,10 +34,12 @@
 //    replays - pickups - jobs - screens and saved progress - game loop and window
 // ============================================================================
 
-#ifndef __APPLE__
-#error "This build targets macOS (Cocoa + OpenGL + Core Audio through the system frameworks)."
-#endif
-
+#if defined(__EMSCRIPTEN__)
+#include "wasm_compat.h"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#elif defined(__APPLE__)
 #define GL_SILENCE_DEPRECATION
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -55,6 +57,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#else
+#error "This build targets macOS or Emscripten WebAssembly."
+#endif
 
 #include <algorithm>
 #include <array>
@@ -381,8 +386,11 @@ enum Key {
   K_OK,
   K_FIRE,
   K_AIM,
+  K_6,
+  K_7,
+  K_8,
   K_COUNT
-};  // F G H E Q X V T 1-5 RETURN, left mouse (or ctrl), right mouse
+};  // F G H E Q X V T 1-8 RETURN, left mouse (or ctrl), right mouse
 struct Input {
   bool down[K_COUNT] = {}, hit[K_COUNT] = {}, rel[K_COUNT] = {};
   bool any = false;
@@ -687,7 +695,7 @@ struct MB {  // mesh builder: writes into a Mesh through a transform
 
 // Shared by every stage that needs light, sky or weather. The Frame block is filled once per frame by Renderer::environment().
 static const char *GLSL_COMMON = R"GLSL(
-layout(std140) uniform Frame{ mat4 uSh[4]; vec4 uPal[18],uPud[16],uRip[8]; vec4 uSunT,uSunC,uSky,uMoon,uEnvA,uEnvB,uGridP,uFog,uRainP; mat4 uRainM; };
+layout(std140) uniform Frame{ mat4 uSh[4]; vec4 uPal[18],uPud[16],uRip[8]; vec4 uSunT,uSunC,uSky,uMoon,uEnvA,uEnvB,uGridP,uFog,uRainP; mat4 uRainM; vec4 uGfxA,uGfxB; };
 #define uSun uSunT.xyz
 #define uTime uSunT.w
 #define uSunCol uSunC.rgb
@@ -700,19 +708,37 @@ layout(std140) uniform Frame{ mat4 uSh[4]; vec4 uPal[18],uPud[16],uRip[8]; vec4 
 #define uGain uEnvB.y
 #define uCloud uEnvB.z
 #define uNPud int(uEnvB.w)
+#define uShadowTaps uGfxA.x
+#define uIblMix uGfxA.y
+#define uSpecAA uGfxA.z
+#define uMicroStr uGfxA.w
+#define uAoStr uGfxB.x
+#define uContactStr uGfxB.y
+#define uBloomStr uGfxB.z
+#define uFogMie uGfxB.w
 uniform vec3 uCam; uniform vec2 uRes; uniform sampler2D uNoise,uLDat; uniform usampler2D uLIdx;
 const float PI=3.14159265;
 float h11(float p){p=fract(p*.1031);p*=p+33.33;p*=p+p;return fract(p);}
 float h21(vec2 p){vec3 q=fract(vec3(p.xyx)*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}
 vec2 h22(vec2 p){vec3 q=fract(vec3(p.xyx)*vec3(.1031,.1030,.0973));q+=dot(q,q.yzx+33.33);return fract((q.xx+q.yz)*q.zy);}
+float ign(vec2 p){ return fract(52.9829189*fract(dot(p,vec2(.06711056,.00583715)))); }
+vec3 srgbToLin(vec3 c){ c=max(c,vec3(0.)); return mix(c/12.92,pow((c+.055)/1.055,vec3(2.4)),step(vec3(.04045),c)); }
+vec3 linToSrgb(vec3 c){ c=max(c,vec3(0.)); return mix(c*12.92,1.055*pow(c,vec3(1./2.4))-.055,step(vec3(.0031308),c)); }
+float hgPhase(float mu,float g){ float g2=g*g; return (1.-g2)/(4.*PI*pow(max(1.+g2-2.*g*mu,1e-3),1.5)); }
 float nsl(vec2 p,float l){return textureLod(uNoise,p,l).r;}
-float lum(vec3 c){return dot(c,vec3(.25,.66,.09));}
+float lum(vec3 c){return dot(c,vec3(.2126,.7152,.0722));}
 float toSun(vec3 d){ return dot(normalize(d.xz+1e-5),normalize(uSky.xz+1e-5))*.5+.5; }      // 1 towards the sun's side of the horizon, 0 away from it
-vec3 hazeCol(vec3 d){ float az=toSun(d); return mix(uPal[7].rgb,uPal[6].rgb,az*az*az); }
+vec3 hazeCol(vec3 d){
+  vec3 dn=normalize(d+1e-5); float az=toSun(dn);
+  vec3 base=mix(uPal[7].rgb,uPal[6].rgb,az*az*az);
+  float mu=clamp(dot(dn,uSky.xyz),-1.,1.), mie=hgPhase(mu,.72)*uFogMie*(1.-.80*uCloud)*(1.-uNight);
+  return base+uPal[5].rgb*min(mie*.28,.55);
+}
 vec3 skyCol(vec3 d){
   float h=clamp(d.y,0.,1.), s=max(dot(d,uSky.xyz),0.), az=toSun(d), a3=az*az*az;
   vec3 c=mix(mix(uPal[1].rgb,uPal[0].rgb,a3),mix(uPal[3].rgb,uPal[2].rgb,a3*az),smoothstep(0.,.26,h)); c=mix(c,uPal[4].rgb,smoothstep(.12,.80,h));
-  return c+uPal[5].rgb*(pow(s,7.)*.42+pow(s,80.)*1.1);
+  float mie=hgPhase(clamp(dot(d,uSky.xyz),-1.,1.),.76)*uFogMie*(1.-.85*uCloud)*(1.-uNight);
+  return c+uPal[5].rgb*(pow(s,7.)*.42+pow(s,80.)*1.1+min(mie*.18,.40));
 }
 // What a shiny surface at height y sees: sky, plus a believable street canyon near the horizon with its windows lit at night.
 vec3 envAt(vec3 d,float rough,float y){
@@ -731,14 +757,15 @@ vec3 envAt(vec3 d,float rough,float y){
 float hazeAmt(vec3 p){ vec3 v=p-uCam; float d=length(v),k=v.y/uFog.y,h=exp(-max(uCam.y,0.)/uFog.y)*(abs(k)>.001?(1.-exp(-k))/k:1.); return 1.-exp(-d*uFog.x*h-uFog.z*(1.-exp(-d/170.))*min(h,1.)); }
 vec3 fogged(vec3 c,vec3 p){ return mix(c,hazeCol(p-uCam),min(hazeAmt(p),.97)); }
 // ---- lamps, headlights, sirens, neon. Each cell of a map-aligned grid lists the lights that reach it, strongest first ----
-void lamps(vec3 p,vec3 n,vec3 v,float rough,float wrap,inout vec3 dif,inout vec3 spe){
-  if(uGridP.w<.5) return; ivec2 c=ivec2(floor((p.xz-uGridP.xy)*uGridP.z)); if(min(c.x,c.y)<0||max(c.x,c.y)>=96) return; float a=max(rough*rough,.02),a2=a*a;
+void lampsF0(vec3 p,vec3 n,vec3 v,float rough,float wrap,vec3 F0,inout vec3 dif,inout vec3 spe){
+  if(uGridP.w<.5) return; ivec2 c=ivec2(floor((p.xz-uGridP.xy)*uGridP.z)); if(min(c.x,c.y)<0||max(c.x,c.y)>=96) return; float a=max(rough*rough,.02),a2=a*a,nv=max(dot(n,v),.03),kg=(rough+1.)*(rough+1.)/8.;
   for(int k=0;k<16;k++){ uint q=texelFetch(uLIdx,ivec2(c.x*4+(k>>2),c.y),0)[k&3]; if(q==0u) return; int i=int(q)-1;
     vec4 A=texelFetch(uLDat,ivec2(0,i),0); vec3 L=A.xyz-p; float d2=dot(L,L),w=1.-d2*A.w; if(w<=0.) continue; vec4 B=texelFetch(uLDat,ivec2(1,i),0); L*=inversesqrt(d2+1e-4);
-    float at=w*w/(1.+d2*A.w*7.),gz=.22,hi=24.; if(B.w>0.){ vec4 D=texelFetch(uLDat,ivec2(2,i),0); float c=clamp((-dot(L,D.xyz)-B.w)/(1.-B.w),0.,1.); at*=D.w>.5?c*c*(1.8-.8*c)*mix(1.,.16,smoothstep(-.015,.07,-L.y)):smoothstep(0.,.45,c); if(D.w>.5){ gz=.12; hi=7.; at*=min(1.,.2+d2*.02)*mix(.36,1.,abs(n.y)); } } if(at<.002) continue;      // a headlight is brightest in its middle, fades out sideways and is cut off above the lamp, so that it lights the road and not the faces
+    float at=w*w/(1.+d2*A.w*7.),gz=.22,hi=24.; if(B.w>0.){ vec4 D=texelFetch(uLDat,ivec2(2,i),0); float cs=clamp((-dot(L,D.xyz)-B.w)/(1.-B.w),0.,1.); at*=D.w>.5?cs*cs*(1.8-.8*cs)*mix(1.,.16,smoothstep(-.015,.07,-L.y)):smoothstep(0.,.45,cs); if(D.w>.5){ gz=.12; hi=7.; at*=min(1.,.2+d2*.02)*mix(.36,1.,abs(n.y)); } } if(at<.002) continue;      // a headlight is brightest in its middle, fades out sideways and is cut off above the lamp, so that it lights the road and not the faces
     float nl=dot(n,L); if(B.w>0.) nl=mix(nl,1.,gz*step(0.,nl)); dif+=B.rgb*(at*max((nl+wrap)/(1.+wrap),0.));
-    if(rough<.8){ vec3 H=normalize(L+v); float nh=clamp(dot(n,H),0.,1.),dd=nh*nh*(a2-1.)+1.; spe+=B.rgb*(at*min(a2/(dd*dd),hi)*.25*clamp(nl,0.,1.)*(.04+.96*pow(1.-clamp(dot(v,H),0.,1.),5.))); } }
+    if(rough<.88&&nl>0.){ vec3 H=normalize(L+v); float nh=clamp(dot(n,H),0.,1.),vh=clamp(dot(v,H),0.,1.),dd=nh*nh*(a2-1.)+1.,G=1./((nv*(1.-kg)+kg)*(nl*(1.-kg)+kg)); vec3 F=F0+(1.-F0)*pow(1.-vh,5.); spe+=B.rgb*F*(at*min(a2/(PI*dd*dd)*G*.25,hi)*nl); } }
 }
+void lamps(vec3 p,vec3 n,vec3 v,float rough,float wrap,inout vec3 dif,inout vec3 spe){ lampsF0(p,n,v,rough,wrap,vec3(.04),dif,spe); }
 // The city's street lamps beyond the reach of real lights: pools along the kerbs, seen from afar as strings of orange. x: strength at p
 float lampGlow(vec3 p){ float d=length(p.xz-uCam.xz),f=smoothstep(120.,175.,d); if(f<=0.||uNight<=.01) return 0.; vec2 q=p.xz; float in_=step(-478.,q.x)*step(q.x,1908.),lo=in_>0.?p.y:q.x<-1370.?p.y-40.:p.y-2.; f*=mix(.14,1.,in_); float r=(.55+.45*cos(q.x*.2417))*(.55+.45*cos(q.y*.2417)); return f*uNight*exp(-max(lo-1.,0.)*.13)*mix(.45,.35+r,exp(-d*.0018)); }
 // ---- rain lying on the ground. x: damp, y: standing water, z: depth ----
@@ -761,6 +788,9 @@ layout(location=5) in vec4 aI0; layout(location=6) in vec4 aI1; layout(location=
 uniform mat4 uVP; uniform sampler2D uDef; uniform float uGust;
 #ifdef MIRROR
 uniform float uPlane;
+#ifdef WEBGL2
+out float vClip;
+#endif
 #endif
 #ifdef COLOUR
 out vec4 vN; out vec4 vC;
@@ -783,7 +813,11 @@ out vec3 vB; out vec3 vK;
 void main(){ vec3 p=aP,n=aN.xyz,sq=vec3(0.); float amt=0.; int m=int(aM.x*255.+.5); if(aDef>.5){ bend(p,n,sq,amt); if(m==19||m==6) p+=normalize(n)*min(.16*(sq.x+sq.y+sq.z)+.02*amt,.035); } vec4 q=vec4(p,1.),w=vec4(dot(aI0,q),dot(aI1,q),dot(aI2,q),1.); if(m==12){ float g=uGust,a=.035+.03*sin(g*.43+w.x*.031+w.z*.023); w.x+=a*sin(g*1.9+w.x*.55+w.z*.37+w.y*.6)+.012*sin(g*6.3+dot(w.xyz,vec3(2.1,3.3,1.7))); w.z+=a*cos(g*1.6+w.x*.41-w.z*.52+w.y*.5); w.y+=.5*a*sin(g*2.7+w.x*.9+w.z*.7); }      // foliage stirs in the wind
   gl_Position=uVP*w;
 #ifdef COLOUR
-  vN=vec4(dot(aI0.xyz,n),dot(aI1.xyz,n),dot(aI2.xyz,n),amt); vec3 c=aC.rgb; if(m==17&&aTint.w>0.) c*=aTint.rgb; c=pow(c,vec3(2.2)); c*=.94-.30*pow(dot(c,vec3(.33)),1.5); vC=vec4(c,aM.y);
+  vN=vec4(dot(aI0.xyz,n),dot(aI1.xyz,n),dot(aI2.xyz,n),amt); vec3 c=aC.rgb; if(m==17&&aTint.w>0.) c*=aTint.rgb;
+  c=mix(c/12.92,pow((c+.055)/1.055,vec3(2.4)),step(vec3(.04045),c));
+  c*=.94-.28*pow(dot(c,vec3(.33)),1.5);
+  if(aM.z<.01&&m!=16&&m!=30) c=clamp(c,vec3(.012),vec3(.88));
+  vC=vec4(c,aM.y);
   if(m==19||m==6) gl_Position.z-=gl_Position.w*5e-7;                 // paint and posters win over the surface they lie on, however far away
 #endif
 #if defined(P_BASE)&&defined(COLOUR)
@@ -792,8 +826,15 @@ void main(){ vec3 p=aP,n=aN.xyz,sq=vec3(0.); float amt=0.; int m=int(aM.x*255.+.
 #if defined(COLOUR)||defined(CUTDEPTH)
   vP=w.xyz; vUV=aUV; vId=m|int(aM.w*255.+.5)<<8|int(aM.z*255.+.5)<<16; if(m==17&&aTint.w>0.&&fract(sin(dot(floor(aTint.rgb*63.),vec3(1.,7.,31.)))*43.7)>.42) vId|=1<<24; if(aDef>.5) vId|=1<<25;      // bit 24: this colour of car paint carries flakes; 25: the body is bent
 #endif
+#ifdef DEPTH_CLAMP_EMU
+  gl_Position.z=max(gl_Position.z,-gl_Position.w);
+#endif
 #ifdef MIRROR
+#ifdef WEBGL2
+  vClip=w.y-uPlane-.012;
+#else
   gl_ClipDistance[0]=w.y-uPlane-.012;
+#endif
 #endif
 }
 )GLSL";
@@ -811,6 +852,12 @@ vec2 leafUV(vec2 uv,float par){ if(par>.75) return uv; vec2 k=floor(uv),f=uv-k; 
 // the GPU than one that knows everything. LOW: the mirror image in puddles.
 static const char *FS_SCENE = R"GLSL(
 in vec3 vP; in vec4 vN; in vec2 vUV; in vec4 vC; flat in int vId;
+#if defined(MIRROR)&&defined(WEBGL2)
+in float vClip;
+#endif
+#ifdef WEBGL2
+uniform float uCutout;
+#endif
 #ifdef P_BASE
 in vec3 vB; in vec3 vK;                           // cars: the point on the undamaged body, and how much the skin there is squeezed
 float fold(float x){ x=abs(fract(x)-.5)*2.; return x*x*1.7+x*.3-1.; }
@@ -818,25 +865,82 @@ vec4 folds(vec3 p){ float s=p.z*.9+p.y*1.15,w=sin(s*1.7+p.x*2.9)*.30+sin(p.x*4.7
 float crease(vec4 f,vec3 k){ return k.x*(.085*f.x+.075*f.y+.022*f.z)+k.y*(.085*f.w+.04*f.y)+k.z*(.03*f.x+.03*f.y); }
 #endif
 layout(location=0) out vec4 oC;                    // alpha: how strongly wet ground here mirrors the screen, picked up by the reflection pass
-uniform sampler2DArray uAtlas; uniform sampler2D uRefl,uWear,uWords; uniform sampler2DArrayShadow uShadow; uniform float uPlane;
+uniform sampler2DArray uAtlas; uniform sampler2D uRefl,uWear,uWords,uBrdf,uMicro; uniform samplerCube uEnv; uniform sampler2DArrayShadow uShadow; uniform float uPlane;
 #ifdef LOW
 const bool hi=false;
 #else
 const bool hi=true;
 #endif
-#define ENV(d,r) envAt(d,r,vP.y)
+vec3 envSample(vec3 d,float rough,float y){
+  if(uIblMix<.01) return envAt(d,rough,y);
+  vec3 dir=normalize(d+1e-5);
+  float lod=clamp(rough,0.,1.)*4.;
+  vec3 cube=textureLod(uEnv,dir,lod).rgb;
+  float open_=smoothstep(-1.,26.,y), canyon=smoothstep(.32,-.06,dir.y)*(1.-open_*.75);
+  return mix(cube,envAt(dir,rough,y),canyon*.32);
+}
+#define ENV(d,r) envSample(d,r,vP.y)
+float specAA(vec3 n,float rough){
+  if(uSpecAA<.01) return rough;
+  vec3 dndx=dFdx(n),dndy=dFdy(n);
+  float v=min(dot(dndx,dndx)+dot(dndy,dndy),.16)*uSpecAA;
+  return clamp(sqrt(rough*rough+v*.55),.04,1.);
+}
+vec3 applyMicro(vec3 n,vec2 p,float scale,float str,out float mR,out float mA){
+  vec4 mt=texture(uMicro,p*scale); mR=mt.b; mA=mix(1.,mt.a,uMicroStr);
+  if(!hi||uMicroStr<.01||str<=0.) return n;
+  float fp=max(length(dFdx(p)),length(dFdy(p)))*scale;
+  float fade=1.-smoothstep(.018,.12,fp);
+  if(fade<=.001) return n;
+  vec3 dp1=dFdx(vP),dp2=dFdy(vP); vec2 du1=dFdx(p),du2=dFdy(p);
+  vec3 dp2p=cross(dp2,n),dp1p=cross(n,dp1);
+  vec3 T=dp2p*du1.x+dp1p*du2.x, B=dp2p*du1.y+dp1p*du2.y;
+  float invMax=inversesqrt(max(dot(T,T),dot(B,B))+1e-10);
+  vec2 mn=(mt.rg*2.-1.)*(str*uMicroStr*fade);
+  return normalize(n-(T*mn.x+B*mn.y)*invMax);
+}
 vec4 out_(vec3 c,float a){ c=min(c,vec3(48.)); return vec4(fogged(c.r+c.g+c.b<150.?c:vec3(0.),vP),a); }      // what leaves the shader: neither a glint near infinity nor a sliver of a triangle with no direction may get into the smaller copies of the picture
 float ns(vec2 p){return texture(uNoise,p).r;}
 
-float shadowTap(vec3 t,float c,mat2 R){
-  const vec2 K[8]=vec2[8](vec2(-.32,-.94),vec2(.52,-.68),vec2(.96,-.1),vec2(.46,.52),vec2(-.15,.95),vec2(-.72,.45),vec2(-.85,-.32),vec2(.08,-.12));
-  float r=0.; const float px=1./2048.; for(int i=0;i<8;i++) r+=texture(uShadow,vec4(t.xy+R*K[i]*px,c,t.z)); return r/8.;
+float shadowTap(vec3 t,float c,float rad,float ang){
+#ifdef WEBGL2
+  float px=rad/2048.;
+  if(uShadowTaps<=6.5){
+    float s=0.;
+    s+=texture(uShadow,vec4(t.xy+vec2( .35, .85)*px,c,t.z));
+    s+=texture(uShadow,vec4(t.xy+vec2(-.85, .35)*px,c,t.z));
+    s+=texture(uShadow,vec4(t.xy+vec2(-.35,-.85)*px,c,t.z));
+    s+=texture(uShadow,vec4(t.xy+vec2( .85,-.35)*px,c,t.z));
+    return s*.25;
+  }
+  const vec2 P[8]=vec2[8](
+    vec2(-.65,-.28),vec2( .22,-.74),vec2( .74,-.18),vec2( .28, .68),
+    vec2(-.48, .58),vec2(-.15, .18),vec2( .32, .12),vec2(-.12,-.42));
+  float s=0.;
+  for(int i=0;i<8;i++) s+=texture(uShadow,vec4(t.xy+P[i]*px,c,t.z));
+  return s*.125;
+#else
+  int N=clamp(int(uShadowTaps+.5),4,16); float r=0., invN=1./float(N), px=rad/2048.;
+  for(int i=0;i<N;i++){
+    float fi=float(i), d=sqrt((fi+.5)*invN)*px, th=fi*2.39996323+ang;
+    r+=texture(uShadow,vec4(t.xy+vec2(cos(th),sin(th))*d,c,t.z));
+  }
+  return r*invN;
+#endif
 }
-float shadowAt(vec3 p,vec3 n){                     // four cascades, each fading into the next near its edge
-  float an=h21(gl_FragCoord.xy)*6.283,r=1.,k=1.; mat2 R=mat2(cos(an),sin(an),-sin(an),cos(an));
+float shadowAt(vec3 p,vec3 n){                     // four cascades, slope-scaled normal bias, stable PCF
+  float an=ign(gl_FragCoord.xy)*6.2831853,r=1.,k=1.;
+  float slope=1.-clamp(dot(n,uSun),0.,1.);
   for(int c=0;c<4;c++){
-    vec3 q=p+n*(c==0?.025:c==1?.06:c==2?.20:.80),t=(uSh[c]*vec4(q,1.)).xyz*.5+.5; vec2 e=abs(t.xy-.5); float m=max(e.x,e.y); if(m>.49||t.z>=1.) continue;
-    float s=shadowTap(vec3(t.xy,t.z-(c<3?.0005:.0002)),float(c),R*(c==0?1.8:c==1?1.3:1.1)); r=k<1.?mix(s,r,k):s; if(k<1.||m<.44) return r; k=1.-smoothstep(.44,.49,m);
+    float baseOff=(c==0?.024:c==1?.062:c==2?.20:.78)*(.48+.90*slope);
+    vec3 q=p+n*baseOff,t=(uSh[c]*vec4(q,1.)).xyz*.5+.5; vec2 e=abs(t.xy-.5); float m=max(e.x,e.y); if(m>.49||t.z>=1.) continue;
+    float rad=c==0?2.0:c==1?1.5:c==2?1.2:1.0;
+#ifdef WEBGL2
+    float bias=(c<3?.00078:.00042)+.00062*slope;
+#else
+    float bias=(c<3?.00038:.00018)+.00025*slope;
+#endif
+    float s=shadowTap(vec3(t.xy,t.z-bias),float(c),rad,an); r=k<1.?mix(s,r,k):s; if(k<1.||m<.42) return r; k=1.-smoothstep(.42,.49,m);
   }
   return r;
 }
@@ -850,9 +954,12 @@ float above(float e,float x,float f){ return clamp((x-e)/max(f,1e-4)+.5,0.,1.); 
 float inside(vec2 q,vec2 lo,vec2 hi,vec2 f){ vec2 k=clamp((min(q+f*.5,hi)-max(q-f*.5,lo))/f,0.,1.); return k.x*k.y; }      // share of the pixel that a rectangle covers
 float bar(float x,float c,float w,float f){ return clamp((min(x+f*.5,c+w)-max(x-f*.5,c-w))/f,0.,1.); }
 vec3 desat(vec3 c,float s){ return mix(vec3(lum(c)),c,s); }
-vec3 ambient(vec3 n,float y){                      // sky above, glow from the sun side, light bounced off sunny walls. Down in a street less sky shows, and more of what arrives has been thrown from wall to wall, which makes it warmer
+vec3 ambient(vec3 n,float y){                      // sky above, glow from the sun side, light bounced off sunny walls, enriched by prefiltered HDRI irradiance
   vec3 sf=normalize(vec3(uSky.x,0.,uSky.z)+1e-5); vec3 a=mix(uPal[9].rgb,uPal[8].rgb,n.y*.5+.5)+uPal[10].rgb*max(dot(n,sf),0.)+uPal[11].rgb*max(-dot(n,sf),0.); float open_=smoothstep(-.5,24.,y+n.y*4.);
-  return a*mix(vec3(1.),vec3(1.42,1.33,1.20),uPal[16].w)*mix(mix(vec3(.80),vec3(1.08,.96,.82),uPal[16].w),vec3(1.),open_); }
+  vec3 canyon=mix(mix(vec3(.68,.72,.80),vec3(.92,.88,.84),uPal[16].w),vec3(1.),open_);
+  vec3 base=a*mix(vec3(1.),vec3(1.28,1.24,1.20),uPal[16].w)*canyon;
+  if(uIblMix>.01){ vec3 irr=textureLod(uEnv,n,5.).rgb*canyon*mix(.42,.72,open_); base=mix(base,irr,uIblMix*.40); }
+  return base; }
 
 // ---- standing water ----
 #if defined(P_GROUND)||defined(P_RICH)
@@ -996,9 +1103,19 @@ vec3 screenCol(int ch,vec2 u,float a,float seed){
 #endif
 
 void main(){
+#if defined(MIRROR)&&defined(WEBGL2)
+  if(vClip<0.) discard;
+#endif
+#ifdef WEBGL2
+  if(uCutout!=0.){
+    const float B[16]=float[16](0.,8.,2.,10.,12.,4.,14.,6.,3.,11.,1.,9.,15.,7.,13.,5.);
+    ivec2 bp=ivec2(gl_FragCoord.xy)&3; float th=(B[bp.y*4+bp.x]+.5)/16.;
+    if(uCutout>0.?th>uCutout:th<=-uCutout) discard;
+  }
+#endif
   vec3 Ng=normalize(cross(dFdx(vP),dFdy(vP))); vec3 V=uCam-vP; float dist=length(V); V/=dist; if(dot(Ng,V)<0.) Ng=-Ng;
   vec3 N=normalize(vN.xyz); if(dot(N,Ng)<0.) N=-N;
-  int id=vId&255; float par=float((vId>>8)&255)/255.; vec3 alb=vC.rgb; float rough=vC.a, metal=0., em=float((vId>>16)&255)/255.*8.*uGain, alpha=1., spec=.04, clear=0., wrap=0.; vec3 emi=alb*em; vec2 uv=vUV; vec3 wet=vec3(0.),film=vec3(0.);
+  int id=vId&255; float par=float((vId>>8)&255)/255.; vec3 alb=vC.rgb; float rough=vC.a, metal=0., em=float((vId>>16)&255)/255.*8.*uGain, alpha=1., spec=.04, clear=0., wrap=0., microAO=1., sheen=0.; vec3 emi=alb*em; vec2 uv=vUV; vec3 wet=vec3(0.),film=vec3(0.);
   vec2 f2=max(abs(dFdx(uv)),abs(dFdy(uv)))+1e-6, fp=max(abs(dFdx(vP.xz)),abs(dFdy(vP.xz))); float fw=max(f2.x,f2.y), fg=max(fp.x,fp.y);     // pixel footprint in uv and on the ground
   float close=1.-smoothstep(.008,.05,fw);
 
@@ -1050,9 +1167,14 @@ void main(){
     float m=max(pline(b.y,.075,fb.y),pline(b.x,.028,fb.x)); float v=mix(h21(c),.5,far),v2=mix(h21(c+9.),.5,far);
     alb=desat(alb,.80); vec3 bc=alb*(.70+.52*v)*mix(vec3(1.06,.96,.92),vec3(.92,1.02,1.06),v2); bc*=mix(1.,.55,step(.95,v2)*(1.-far)); vec3 mort=mix(vec3(.21,.195,.18),alb,.25);
     alb=mix(bc,mort,m); float soot=ns(uv*vec2(.35,.035)), blot=ns(uv*.09); alb*=.80+.40*blot; alb*=mix(1.,.80,smoothstep(.48,.78,soot)); alb=mix(alb,alb*vec3(1.12,1.08,1.04)+.012,smoothstep(.62,.8,ns(uv*vec2(.22,.11)+.4))*.6);
-    rough=.92; if(hi&&fb.y<.8) N=bump(N,v*.25*(1.-m)-m,.0032*(1.-far));
+    float mR,mA; N=applyMicro(N,uv,2.4,.28*(1.-far),mR,mA);
+    rough=clamp(mix(mix(.70,.92,v),.96,m)+(mR-.5)*.14+.06*soot,.52,.98); microAO*=mix(1.,.74,m)*mix(.85,1.,mA);
+    if(hi&&fb.y<.8) N=bump(N,v*.25*(1.-m)-m,.0034*(1.-far));
   } else if(pane<.996&&stone){                     // cut stone; param = block size
-    vec2 bs=fac?vec2(1.6,.85):mix(vec2(.9,.45),vec2(2.4,1.0),par); vec2 b=uv/bs; b.x+=.5*mod(floor(b.y),2.); float fs=smoothstep(.4,1.2,fw/bs.y),j=max(pline(b.x,.007/bs.x,f2.x/bs.x),pline(b.y,.007/bs.y,f2.y/bs.y)); float g=texture(uNoise,uv*1.1).b,l=ns(uv*.13); alb*=(.74+.20*mix(h21(floor(b)),.5,fs))*(.72+.35*l+.18*g); alb*=1.-.45*j; alb*=mix(1.,.83,smoothstep(.5,.8,ns(uv*vec2(.5,.05)+.2))); rough=.85; if(hi) N=bump(N,g*.3*close-j,.003);
+    vec2 bs=fac?vec2(1.6,.85):mix(vec2(.9,.45),vec2(2.4,1.0),par); vec2 b=uv/bs; b.x+=.5*mod(floor(b.y),2.); float fs=smoothstep(.4,1.2,fw/bs.y),j=max(pline(b.x,.007/bs.x,f2.x/bs.x),pline(b.y,.007/bs.y,f2.y/bs.y)); float g=texture(uNoise,uv*1.1).b,l=ns(uv*.13); alb*=(.74+.20*mix(h21(floor(b)),.5,fs))*(.72+.35*l+.18*g); alb*=1.-.45*j; alb*=mix(1.,.83,smoothstep(.5,.8,ns(uv*vec2(.5,.05)+.2)));
+    float mR,mA; N=applyMicro(N,uv,1.4,.24*(1.-fs),mR,mA);
+    rough=clamp(mix(.58,.86,l*.5+mR*.5)+.12*j,.45,.96); microAO*=mix(1.,.76,j)*mix(.86,1.,mA);
+    if(hi) N=bump(N,g*.3*close-j,.003);
   } else if(id==4){                                // apartment glass with a room behind it, set in a modelled frame
     vec2 cid=floor(uv/vec2(3.1,3.3)),lq=vec2(uv.x-cid.x*3.1-1.55,uv.y-cid.y*3.3); float r=h21(cid*1.7+floor(vP.xz*.05)); vec3 R3=normalize(cross(vec3(0,1,0),N)+vec3(1e-4,0,0)); sh=shadowAt(vP,N); float share=mix(uHomes,uOffice*.6,step(.8,h21(floor(vP.xz*.02)))),far=smoothstep(.5,1.6,fw),lit=mix(step(1.-share,fract(r*7.13)),share,far);
     vec3 inn=windowCol(vec2(lq.x*1.05,lq.y),vec2(-.72,.9),vec2(.72,2.7),r,vec3(dot(-V,R3),-V.y,max(dot(V,N),.05)),N,V,sh,fw,lit,0.,far);
@@ -1079,19 +1201,27 @@ void main(){
       if(isl&&h21(floor(p/7.)+3.)>.9875){ vec2 mc=fract(p/7.)*7.-3.5-2.*(h22(floor(p/7.))-.5),mk=abs(fract(mc/.075)-.5); float mr=length(mc),st=mix(smoothstep(.34,.24,max(mk.x,mk.y)),.4,smoothstep(.015,.05,fg)); a=mix(a,mix(vec3(.026,.025,.024),vec3(.085,.080,.074),mr>.345?smoothstep(.006+fg,.0,abs(mr-.352))*-.8+.8:st),smoothstep(.41+fg,.40,mr)); }      // cast iron covers: a waffle of studs in a ring
       vec2 r2=mat2(.8,.6,-.6,.8)*p; oil=max(smoothstep(.60,.74,ns(r2*.057+.7)*.55+ns(p*.0127+.2)*.45),texture(uWear,r2/23.+.2).a*smoothstep(.55,.70,ns(p*.0091+.5)))*.7;
     }
-    a*=1.-.80*ck; a=mix(a,vec3(.020,.020,.022),seal*.88); a*=1.-.36*oil; rough=.94-.20*oil-.14*seal;
-    if(id==19){ float w=smoothstep(.26,.50,texture(uNoise,p*.9+.3).r*.6+ns(p*.17)*.55); w*=1.-.85*ck; a=mix(a,desat(alb,.82)*(.55+.30*q+.16*g),mix(w*.90,.72,smoothstep(.05,.3,fg))); rough=.75; }
+    a*=1.-.80*ck; a=mix(a,vec3(.020,.020,.022),seal*.88); a*=1.-.36*oil;
+    float mR,mA; N=applyMicro(N,p,1.6,.34*(1.-seal),mR,mA);
+    rough=clamp(.88-.24*oil-.26*seal+(mR-.5)*.16-.10*smoothstep(.55,.85,q),.30,.96); microAO*=mix(1.,.65,ck)*mix(.82,1.,mA);
+    if(id==19){ float w=smoothstep(.26,.50,texture(uNoise,p*.9+.3).r*.6+ns(p*.17)*.55); w*=1.-.85*ck; a=mix(a,desat(alb,.82)*(.55+.30*q+.16*g),mix(w*.90,.72,smoothstep(.05,.3,fg))); rough=mix(rough,.68,w*.75); }
     alb=a; if(vP.y<3.&&p.y>-7.) wet=puddle(p); film=pools(p); if(hi&&fg<.05) N=bump(N,g*.55*close*(1.-seal)+l*.3,.0042*(1.-smoothstep(.01,.05,fg)));
   } else if(id==3){                                // sidewalk flags with joints, gum, stains and the odd hairline crack
     vec2 p=vP.xz; vec2 c=p/1.52; float j=max(pline(c.x,.0065,fp.x/1.52),pline(c.y,.0065,fp.y/1.52)),ff=smoothstep(.4,1.1,fg/1.52); vec2 ci=floor(c); float t=mix(h21(ci),.5,ff);
     float g=texture(uNoise,p*1.3).b,l=ns(p*.07),q=ns(p*.31); alb*=(.60+.20*t)*(.68+.36*l+.24*q)*(.84+.32*g)*mix(vec3(1.02,1.,.96),vec3(.96,1.,1.04),mix(h21(ci+2.),.5,ff));
     vec2 gc=p*2.3; vec2 gi=floor(gc); vec2 go=h22(gi); float gz=h21(gi+4.),gum=smoothstep(.30,.75,ns(p*.043+.6))*step(.74,gz)*smoothstep(.02+fg*2.,-.01,length((fract(gc)-.15-.7*go)*vec2(1.,.8+.5*go.x))-.045-.3*(gz-.74)); alb=mix(alb,vec3(.055),gum*.7);
     float ck=texture(uWear,p/9.+h22(ci)).r*step(.78,h21(ci+6.))*(1.-ff); alb*=1.-.7*ck; alb*=1.-.60*j; alb*=1.-.30*smoothstep(.58,.78,ns(p*.11+.3)); alb*=1.-.45*texture(uWear,p/10.).a;
-    wet=puddle(p); film=pools(p)*vec3(1.,.55,1.); rough=.90; if(hi&&fg<.05) N=bump(N,g*.4*close-j,.0035*(1.-smoothstep(.01,.05,fg)));
+    wet=puddle(p); film=pools(p)*vec3(1.,.55,1.);
+    float mR,mA; N=applyMicro(N,p,1.5,.24,mR,mA);
+    rough=clamp(.74+.18*mR+.12*j-.10*t,.56,.96); microAO*=mix(1.,.72,max(j,ck))*mix(.86,1.,mA);
+    if(hi&&fg<.05) N=bump(N,g*.4*close-j,.0035*(1.-smoothstep(.01,.05,fg)));
   } else if(id==15){                               // hexagonal plaza pavers
     vec2 p=vP.xz/.32; const vec2 s=vec2(1.,1.7320508); vec4 hc=floor(vec4(p,p-vec2(.5,1.))/s.xyxy)+.5; vec4 h=vec4(p-hc.xy*s,p-(hc.zw+.5)*s); vec4 z=dot(h.xy,h.xy)<dot(h.zw,h.zw)?vec4(h.xy,hc.xy):vec4(h.zw,hc.zw+.5);
     vec2 a=abs(z.xy); float d=.5-max(dot(a,s*.5),a.x); float k=fg/.32; float j=mix(clamp((.034-d)/max(k,.02)+.5,0.,1.),.13,smoothstep(.12,.45,k)); float fd=1.-smoothstep(.2,.7,k),l=ns(vP.xz*.06),g=texture(uNoise,vP.xz*1.4).b,q=ns(vP.xz*.27+.1),t=mix(.5,h21(z.zw),fd);
-    alb*=(.70+.30*t)*(.66+.42*l+.16*q)*(.84+.32*g)*mix(vec3(1.05,.98,.93),vec3(.95,1.,1.05),mix(.5,h21(z.zw+7.),fd)); alb*=1.-.52*j; alb*=1.-.35*smoothstep(.60,.78,ns(vP.xz*.10+.5)); alb*=1.-.4*texture(uWear,vP.xz/11.).a; wet=puddle(vP.xz); rough=.88; if(hi&&k<.5) N=bump(N,g*.35*close-j,.0045*fd);
+    alb*=(.70+.30*t)*(.66+.42*l+.16*q)*(.84+.32*g)*mix(vec3(1.05,.98,.93),vec3(.95,1.,1.05),mix(.5,h21(z.zw+7.),fd)); alb*=1.-.52*j; alb*=1.-.35*smoothstep(.60,.78,ns(vP.xz*.10+.5)); alb*=1.-.4*texture(uWear,vP.xz/11.).a; wet=puddle(vP.xz);
+    float mR,mA; N=applyMicro(N,vP.xz,1.8,.22*fd,mR,mA);
+    rough=clamp(mix(.66,.86,t*.5+mR*.5)+.14*j,.50,.96); microAO*=mix(1.,.74,j)*mix(.86,1.,mA);
+    if(hi&&k<.5) N=bump(N,g*.35*close-j,.0045*fd);
     film=pools(vP.xz)*vec3(1.,.55,1.);
   }
 #endif
@@ -1106,7 +1236,7 @@ void main(){
     if(dot(vN.xyz,V)<0.){ oC=out_(vec3(.045,.047,.050)*(.7+.6*ns(vP.xz*.7+vP.y*1.3))*(ambient(N,vP.y)+uSunCol*max(dot(N,uSun),0.)*shadowAt(vP,N)),0.); return; }
     vec3 Px=dFdx(vP),Py=dFdy(vP); vec2 ux=dFdx(uv),uy=dFdy(uv); float det=ux.x*uy.y-uy.x*ux.y; det=abs(det)<1e-12?1e-12:det; float su=length(Px*uy.y-Py*ux.y),sv=length(Py*ux.x-Px*uy.x),a=clamp(su/max(sv,1e-9),.1,10.); a=exp2(floor(log2(a)*4.+.5)*.25); float W=su/abs(det);
     int ch=int(par*16.+.5)&15; vec2 cell=clamp(vec2(W,W/a)/.055,vec2(1.),vec2(4e3)),u=uv; float px=max(f2.x*cell.x,f2.y*cell.y),led=1.-smoothstep(.25,.6,px); u=mix(u,(floor(u*cell)+.5)/cell,led); vec3 c=pow(max(screenCol(ch,clamp(u,0.,1.),a,h21(floor(vP.xz*.1))),0.),vec3(1.6)); vec2 e=fract(uv*cell)-.5; c*=mix(1.,smoothstep(.55,.25,length(e))*1.9,led*.85);
-    vec3 R=reflect(-V,N); float sh=shadowAt(vP,N); c=c*max(em,1.2*uGain)*mix(.34,.52,uNight)+vec3(.008)*(ambient(N,vP.y)+uSunCol*max(dot(N,uSun),0.)*sh)+ENV(R,.5)*.012; oC=out_(c,0.); return;
+    vec3 R=reflect(-V,N); float sh=shadowAt(vP,N); float ledGain=mix(.42,.74,uNight); c=c*max(em,1.22*uGain)*ledGain+vec3(.008)*(ambient(N,vP.y)+uSunCol*max(dot(N,uSun),0.)*sh)+ENV(R,.35)*.025; oC=out_(c,0.); return;
   } else if(id==10){                               // fountain water over a tiled floor
     vec2 p=vP.xz,c0=p-uPud[0].xy; float r=length(c0),sh=shadowAt(vP,vec3(0,1,0)); bool pool=par<.5; vec2 g=waves(p,9.)*.016; float turb=0.;
     if(pool){ float a=atan(c0.y,c0.x),sg=PI*.2,ai=(a-sg*floor(a/sg+.5)); vec2 dv=vec2(r*cos(ai)-1.8,r*sin(ai)); float rr=length(dv); vec2 er=c0/max(r,.01),et=vec2(-er.y,er.x); vec2 dd=(er*dv.x+et*dv.y)/(rr+.02);          // rings where the ten rim jets and the overflow land
@@ -1141,11 +1271,22 @@ void main(){
   if(id==6){                                       // printed signage
     vec4 t=texture(uAtlas,vec3(fract(uv.x),uv.y,floor(uv.x))); alpha=t.a; if(alpha<.35) discard; alb=desat(t.rgb,.90)*vC.rgb*.90; emi=alb*em; alb*=.80+.3*ns(vP.xz*.4+vP.y*.3); if(par>.5) alpha=1.; if(rough<.68&&dot(vN.xyz,V)<0.){ alb=vec3(.115,.118,.122)*(.7+.6*ns(vP.xz*.9+vP.y*1.7)); emi=vec3(0.); } rough=.55;      // from behind: plain sheet metal; cloth (rough) shows through
   } else if(id==12){                               // foliage: cards cut out by a picture of twigs, lit as one soft crown
-    vec2 dx=dFdx(uv),dy=dFdy(uv); float lay=leafLayer(par,length(dFdx(vP))/max(length(dx),1e-7)); vec4 t=textureGrad(uLeaf,vec3(leafUV(uv,par),lay),dx,dy); alpha=clamp((t.a-.5)/max(fwidth(t.a),.02)+.5,0.,1.); if(alpha<.02) discard;
+    vec2 dx=dFdx(uv),dy=dFdy(uv); float lay=leafLayer(par,length(dFdx(vP))/max(length(dx),1e-7)); vec4 t=textureGrad(uLeaf,vec3(leafUV(uv,par),lay),dx,dy); alpha=clamp((t.a-.5)/max(fwidth(t.a),.02)+.5,0.,1.);
+#ifdef WEBGL2
+    if(alpha<.42) discard;
+#else
+    if(alpha<.02) discard;
+#endif
     float sh=t.r*1.35+.10,hue=t.g-.5; alb=desat(alb,.86)*mix(vec3(1.),vec3(1.22,.96,.62),hue)*sh*(.60+.62*t.b); N=normalize(vN.xyz+vec3(0,.25,0)+V*.6*max(1.-length(vN.xyz),0.)); wrap=.45; rough=.72; spec=.03; alb*=mix(1.,.8,uWet);
     float back=max(dot(-N,uSun),0.)*.55+pow(max(dot(-V,uSun),0.),4.)*.8; if(uSunCol.g>.002) emi+=alb*vec3(1.05,1.,.55)*uSunCol*back*shadowAt(vP+uSun*.35,uSun)*.62;      // the sun shining through
   } else {                                         // chain link
-    vec2 g=vec2(uv.x+uv.y,uv.x-uv.y)/.085; vec2 f=abs(fract(g)-.5); float d=.5-max(f.x,f.y); float k=fw/.085; alpha=mix(1.-smoothstep(.10,.10+k*1.4,d),.36,smoothstep(.5,1.4,k)); if(alpha<.06) discard; metal=.7; rough=.45;
+    vec2 g=vec2(uv.x+uv.y,uv.x-uv.y)/.085; vec2 f=abs(fract(g)-.5); float d=.5-max(f.x,f.y); float k=fw/.085; alpha=mix(1.-smoothstep(.10,.10+k*1.4,d),.36,smoothstep(.5,1.4,k));
+#ifdef WEBGL2
+    if(alpha<.30) discard;
+#else
+    if(alpha<.06) discard;
+#endif
+    metal=.7; rough=.45;
   }
 #endif
 #ifdef P_PANE
@@ -1154,49 +1295,77 @@ void main(){
 
 #ifdef P_BASE
   if(id==7){                                // metal; param = bare metal amount
-    metal=par; float s=ns(uv*vec2(.7,3.)); rough=clamp(rough*(.75+.5*s),.05,1.); alb*=.82+.3*s; float rust=smoothstep(.60,.86,ns(uv*vec2(.37,.21)+vP.zx*.043)*.65+ns(uv*vec2(1.9,.55))*.45)*(1.-par); alb=mix(desat(alb,.82)*mix(.92,1.,par),vec3(.16,.075,.035),rust*.40); clear=(1.-par)*.35*(1.-rust);
+    float s=ns(uv*vec2(.7,3.)); float rust=smoothstep(.60,.86,ns(uv*vec2(.37,.21)+vP.zx*.043)*.65+ns(uv*vec2(1.9,.55))*.45)*(1.-par);
+    float mR,mA; N=applyMicro(N,uv,2.6,.16+.18*rust,mR,mA);
+    metal=par*(1.-rust*.85); rough=clamp(mix(rough*mix(.82,.58,par)*(.74+.46*s)+(mR-.5)*.12,.92,rust),.08,.96); microAO*=mix(.88,1.,mA);
+    alb*=.82+.3*s; alb=mix(desat(alb,.82)*mix(.92,1.,par),vec3(.16,.075,.035),rust*.42); clear=(1.-par)*.38*(1.-rust);
   } else if(id==8||id==9){                         // planks / skate-lite plywood
-    if(id==8&&par>.5){ float br=ns(uv*vec2(1.7,.30)); alb*=.45+1.0*br; rough=.95; if(hi) N=bump(N,br*close,.010); }      // bark: furrows running up the trunk
+    if(id==8&&par>.5){ float br=ns(uv*vec2(1.7,.30)); alb*=.45+1.0*br; rough=clamp(.86+.12*br,.75,.98); if(hi) N=bump(N,br*close,.010); }      // bark: furrows running up the trunk
     else { float w=id==8?.14:1.22; float k=floor(uv.y/w); float f=fract(uv.y/w); vec2 q=vec2(uv.x*.35+h11(k)*7.,uv.y*(id==8?3.5:1.2)); float gr=ns(q)*.7+ns(q*vec2(3.,4.))*.3;
-    alb=desat(alb,.86)*(.62+.55*gr)*(id==8?.82+.3*h11(k+2.):1.); float j=pline(uv.y/w,.004/w,f2.y/w); alb*=1.-.65*j; rough=id==8?.75:.55; if(hi) N=bump(N,gr*close-j,.0016);
-    if(id==9){ float sc=smoothstep(.56,.72,texture(uNoise,uv*vec2(.12,1.9)).r); alb=mix(alb,alb*.58,sc*.5); alb*=1.-.35*smoothstep(.55,.8,ns(uv*.17+.2)); } }
-  } else if(id==11){ float w=ns(uv*2.3); alb=desat(alb,.94)*(.88+.10*w+.08*ns(uv*7.1)); wrap=.30; rough=.95; spec=.03;           // cloth
-  } else if(id==16){ emi=alb*(em+1.5*uGain);             // neon, lamps
+    alb=desat(alb,.86)*(.62+.55*gr)*(id==8?.82+.3*h11(k+2.):1.); float j=pline(uv.y/w,.004/w,f2.y/w); alb*=1.-.65*j;
+    float mR,mA; N=applyMicro(N,uv,1.8,.16,mR,mA);
+    rough=clamp((id==8?.72:.50)+(mR-.5)*.16+.15*j,.35,.95); microAO*=mix(1.,.74,j)*mix(.90,1.,mA); if(hi) N=bump(N,gr*close-j,.0016);
+    if(id==9){ float sc=smoothstep(.56,.72,texture(uNoise,uv*vec2(.12,1.9)).r); alb=mix(alb,alb*.58,sc*.5); alb*=1.-.35*smoothstep(.55,.8,ns(uv*.17+.2)); rough=mix(rough,.78,sc*.5); } }
+  } else if(id==11){ float w=ns(uv*2.3),mR,mA; N=applyMicro(N,uv,5.0,.14,mR,mA); alb=desat(alb,.94)*(.88+.10*w+.08*ns(uv*7.1)); wrap=.30; rough=clamp(.84+.14*mR,.75,.98); spec=.03; sheen=.22; microAO*=mix(.90,1.,mA);           // cloth
+  } else if(id==16){ emi=alb*(em+1.9*uGain);             // neon, lamps
   } else if(id==17){                               // car paint under clear coat. Some colours carry flakes, all carry dust near the sills and streaks where the rain ran down
-    vec3 b=vB; float sat_=max(alb.r,max(alb.g,alb.b)),fl=(vId>>24&1)!=0?step(sat_,.62):0.; clear=1.; rough=max(rough,.42); alb=desat(alb,.94)*(.80+.08*ns(vP.xz*.5));
+    vec3 b=vB; float sat_=max(alb.r,max(alb.g,alb.b)),fl=(vId>>24&1)!=0?step(sat_,.62):0.; clear=1.; rough=max(rough,.36); alb=desat(alb,.94)*(.80+.08*ns(vP.xz*.5));
     float dust=smoothstep(.85,.22,b.y)*(.45+.55*ns(b.xy*vec2(.7,1.3)+b.z)),run=smoothstep(.50,.95,ns(vec2(b.x*2.1+b.z*1.7,b.y*.16+.3)))*smoothstep(.55,.25,abs(N.y)); dust=max(dust,run*.30)*mix(.45,1.,smoothstep(.02,.22,lum(alb))); alb=mix(alb,vec3(.13,.115,.10),dust*.42); clear=1.-dust*.62;
-    if(hi&&fl>0.){ alb*=mix(.74,1.22,pow(clamp(dot(N,V),0.,1.),1.4)); metal=.38; rough=.38; float c0=smoothstep(.0035,.0012,length(fwidth(b))); if(c0>0.) alb*=1.+c0*(1.1*step(.955,h21(floor(b.xy*620.)+floor(b.z*620.)*7.))-.05); }
+    if(hi&&fl>0.){ alb*=mix(.74,1.22,pow(clamp(dot(N,V),0.,1.),1.4)); metal=.42; rough=.34; float c0=smoothstep(.0035,.0012,length(fwidth(b))); if(c0>0.) alb*=1.+c0*(1.1*step(.955,h21(floor(b.xy*620.)+floor(b.z*620.)*7.))-.05); }
     if((vId>>25&1)!=0){                      // bent: the folds again, sharp to the pixel, scuffs where something rubbed, and a little bare metal where a fold is sharp enough to crack the paint
       vec4 f=folds(b); vec3 k=max(vK-.015,0.); float bent=smoothstep(.01,.06,vN.w),dm=min(k.x+k.y+k.z,1.); if(hi) N=bump(N,crease(f,k)*bent,.8);
       float n=ns(b.xy*.42+b.z*.31),m=ns(b.zy*1.3+b.x*.9),near=smoothstep(.10,.42,vN.w),rub=near*smoothstep(.55,.72,n*.5+m*.5+dm*.10),lines=ns(vec2(b.x*.55+b.z*.5,b.y*4.6)); rub*=smoothstep(.40,.64,lines)*.9+.1;
       vec4 e4=smoothstep(vec4(.80),vec4(.985),abs(f))*vec4(k.x+k.z*.5,k.x+k.z*.5,k.x*.6,k.y); float crack=max(max(e4.x,e4.y),max(e4.z,e4.w)); crack=smoothstep(.16,.46,crack*(.35+1.3*m)*smoothstep(.42,.60,n+dm*.12));
       vec3 mark=mix(vec3(.115,.11,.105),vec3(.05,.047,.044),smoothstep(.03,.30,lum(alb))); alb=mix(alb*mix(1.,.80,smoothstep(.05,.7,dm)),mark,rub*.62); alb=mix(alb,vec3(.20,.195,.19),crack*.75); metal=max(metal,crack*.55); clear*=1.-.80*max(rub,crack); rough=mix(rough,mix(.66,.42,crack),max(rub,crack)); }
-  } else if(id==18){ wrap=.25; rough=.6; alb=desat(alb,1.12)*.86;            // skin
-  } else if(id==20){ float g=texture(uNoise,uv*.9).b,l=ns(uv*.07); alb*=(.6+.6*l)*(.8+.4*g); rough=.95;
-  } else if(id==21){ float f=fract(uv.y/.09),k=smoothstep(.045,.012,f2.y); f=sqrt(max(4.*f*(1.-f),0.)); alb*=mix(.92,.52+.48*f,k); if(hi) N=bump(N,f*k,.004); metal=.35; rough=.5;
-  } else if(id==23){ rough=.9; alb*=.8+.4*texture(uNoise,uv*2.).b;
-  } else if(id==24){ float g=texture(uNoise,uv*9.).b; alb*=.6+.9*g; rough=.95; }
+  } else if(id==18){ float mR,mA; N=applyMicro(N,uv,6.0,.08,mR,mA); wrap=.28; rough=clamp(.46+.16*mR,.38,.68); alb=desat(alb,1.10)*.88; microAO*=mix(.93,1.,mA);            // skin
+  } else if(id==20){ float g=texture(uNoise,uv*.9).b,l=ns(uv*.07),mR,mA; N=applyMicro(N,uv,1.1,.28,mR,mA); alb*=(.6+.6*l)*(.8+.4*g); rough=clamp(.78+.18*mR,.65,.96); microAO*=mix(.86,1.,mA);
+  } else if(id==21){ float f=fract(uv.y/.09),k=smoothstep(.045,.012,f2.y); f=sqrt(max(4.*f*(1.-f),0.)); alb*=mix(.92,.52+.48*f,k); if(hi) N=bump(N,f*k,.004); metal=.40; rough=.46;
+  } else if(id==23){ float g=texture(uNoise,uv*2.).b; rough=clamp(.78+.18*g,.68,.95); alb*=.8+.4*g;
+  } else if(id==24){ float g=texture(uNoise,uv*9.).b; alb*=.6+.9*g; rough=.94; }
 #endif
 
   // ---- lighting
   float damp=max(min(wet.x,1.),film.x), mw=0.;
-  if(damp>0.){ alb*=mix(1.,.46,damp); alb=desat(alb,1.+.25*damp); rough=mix(rough,mix(.38,.27,film.x),damp*.85); spec=mix(spec,.05,damp); N=normalize(mix(N,vec3(0.,1.,0.),damp*.6+.35*film.y)); }
+  if(damp>0.){ alb*=mix(1.,.46,damp); alb=desat(alb,1.+.25*damp); rough=mix(rough,mix(.34,.22,film.x),damp*.88); spec=mix(spec,.05,damp); N=normalize(mix(N,vec3(0.,1.,0.),damp*.6+.35*film.y)); }
 #if defined(P_BASE)||defined(P_WALL)
-  if(uWet>0.){ float k=uWet*smoothstep(.1,.7,Ng.y+.12); alb*=1.-.35*k; rough=mix(rough,min(rough,.42),k); }
+  if(uWet>0.){ float k=uWet*smoothstep(.1,.7,Ng.y+.12); alb*=1.-.35*k; rough=mix(rough,min(rough,.36),k); }
 #endif
-  float ndl=dot(N,uSun),sn=ndl>-wrap&&uSunCol.g>.002?shadowAt(vP,Ng):0.,dif=max((ndl+wrap)/(1.+wrap),0.)*sn; vec3 ld=uPal[17].rgb*(lampGlow(vP)*(.6+.4*N.y)),ls=vec3(0.); lamps(vP,N,V,rough,wrap,ld,ls); vec3 amb=ambient(N,vP.y);
+  rough=specAA(N,rough);
+  float ndl=dot(N,uSun),sn=ndl>-wrap&&uSunCol.g>.002?shadowAt(vP,Ng):0.,dif=max((ndl+wrap)/(1.+wrap),0.)*sn;
   vec3 F0=mix(vec3(spec),alb,metal); vec3 dcol=alb*(1.-metal);
+  vec3 ld=uPal[17].rgb*(lampGlow(vP)*(.6+.4*N.y)),ls=vec3(0.); lampsF0(vP,N,V,rough,wrap,F0,ld,ls); vec3 amb=ambient(N,vP.y)*microAO;
   vec3 H=normalize(V+uSun); float a=max(rough*rough,.012),nh=max(dot(N,H),0.),vh=clamp(dot(V,H),0.,1.),nv=clamp(dot(N,V),.03,1.); float dd=nh*nh*(a*a-1.)+1.; float D=a*a/(PI*dd*dd); float k=(rough+1.)*(rough+1.)/8.; float nl=max(ndl,0.); float G=1./((nv*(1.-k)+k)*(nl*(1.-k)+k)); vec3 F=F0+(1.-F0)*pow(1.-vh,5.);
-  vec3 c=dcol*(uSunCol*dif+amb+ld)+uSunCol*F*min(D*G*.25,16.)*nl*sn+ls*mix(vec3(1.),alb*14.,metal);
-  vec3 R=reflect(-V,N); vec3 Fe=F0+(max(vec3(1.-rough),F0)-F0)*pow(1.-nv,5.);
+  vec3 kD_dir=(1.-F*(1.-metal));
+  vec3 c=dcol*(uSunCol*dif*kD_dir+amb+ld)+uSunCol*F*min(D*G*.25,16.)*nl*sn+ls;
+  vec3 R=reflect(-V,N);
+  bool addIbl=true;
 #ifdef P_GROUND
   if(film.x>0.&&Ng.y>.6){ mw=(.04+.96*pow(1.-clamp(dot(normalize(mix(N,vec3(0,1,0),film.y)),V),0.,1.),mix(3.6,5.,film.y)))*mix(film.x*.95,1.,film.y)*(1.-wet.y); c*=1.-.35*film.y*film.z; } else if(hi&&uNight>.01&&Ng.y>.6) mw=uNight*(id==2||id==19?.62:.20)*pow(1.-max(V.y,0.),3.)*(1.-wet.y)*(.55+.9*ns(vP.xz*.05));      // the reflection itself is added by the screen-space pass
-  if(!hi||mw==0.||film.x<=0.)
+  if(hi&&mw>0.&&film.x>0.) addIbl=false;
 #endif
-  if(rough<.86||metal>.3) c+=ENV(R,rough)*Fe*mix(.55,1.,metal)*(1.-rough*.55);
+  float hOcc=clamp(1.+dot(R,Ng),0.,1.); hOcc*=hOcc;
+  if(addIbl){
+    if(uIblMix>.01){
+      vec2 brdf=texture(uBrdf,vec2(nv,rough)).rg;
+      vec3 FssEss=F0*brdf.x+brdf.y;
+      float Ess=brdf.x+brdf.y, Ems=1.-Ess;
+      vec3 Favg=F0+(1.-F0)/21., FmsEms=FssEss*Favg/max(1.-Ems*Favg,1e-4)*Ems;
+      c+=ENV(R,rough)*(FssEss+FmsEms)*hOcc*microAO*mix(.85,1.12,metal);
+    } else if(rough<.86||metal>.3){
+      vec3 Fe=F0+(max(vec3(1.-rough),F0)-F0)*pow(1.-nv,5.);
+      c+=ENV(R,rough)*Fe*mix(.55,1.,metal)*(1.-rough*.55)*hOcc*microAO;
+    }
+  }
 #ifdef P_BASE
-  if(clear>0.){ float Fc=.04+.96*pow(1.-nv,5.); vec3 dl=vec3(0.),sl=dl; if(uGridP.w>.5) lamps(vP,N,V,.12,0.,dl,sl); c=mix(c,ENV(R,id==17?.21:mix(.05,.20,uNight)),Fc*clear); c+=(uSunCol*pow(max(dot(R,uSun),0.),420.)*5.*sn+sl)*clear; }
-  if(id==18) c+=vec3(.5,.13,.06)*dcol*uSunCol*smoothstep(-.35,.15,ndl)*smoothstep(.45,.05,ndl)*sn*.5;
+  if(clear>0.){
+    float cr=specAA(N,id==17?.11:mix(.06,.16,uNight));
+    float Fc=.04+.96*pow(1.-nv,5.), ac=cr*cr, ddc=nh*nh*(ac*ac-1.)+1., Dc=ac*ac/(PI*ddc*ddc), kc=(cr+1.)*(cr+1.)/8., Gc=1./((nv*(1.-kc)+kc)*(nl*(1.-kc)+kc));
+    vec3 dl=vec3(0.),sl=dl; if(uGridP.w>.5) lampsF0(vP,N,V,cr,0.,vec3(.04),dl,sl);
+    c=mix(c,ENV(R,cr)*hOcc,Fc*clear*.92);
+    c+=(uSunCol*Fc*min(Dc*Gc*.25,18.)*nl*sn+sl)*clear;
+  }
+  if(sheen>0.){ c+=alb*pow(1.-nv,3.6)*sheen*(amb*.85+uSunCol*dif*.45); }
+  if(id==18) c+=vec3(.55,.15,.07)*dcol*uSunCol*smoothstep(-.35,.15,ndl)*smoothstep(.50,.05,ndl)*sn*.62;
   if((id==18||id==11)&&uNight>.01) c+=dcol*vec3(.70,.82,1.)*uNight*(.055+.24*pow(1.-nv,2.5)*max(.35+N.y,0.))*smoothstep(16.,6.,distance(vP,uCam));      // people close by never sink into the dark altogether
 #endif
   if(uRainP.x>0.){ float L=distance(vP,uCam); c+=dcol*vec3(1.,.93,.82)*uRainP.x*max(dot(N,V),0.)/(1.+.07*L*L); }      // the lamp on the video camera, in replays of tricks after dark
@@ -1246,6 +1415,126 @@ void main(){ vec4 f=uIVP*vec4(q*2.-1.,1.,1.); vec3 d=normalize(f.xyz/f.w-uCam); 
   c+=uPal[15].rgb*smoothstep(.99955,.99985,s)*(1.-uCloud); if(d.y<0.) c=mix(c,hazeCol(d),smoothstep(0.,-.03,d.y)); o=vec4(mix(c,hazeCol(d),uFog.w*exp(-max(d.y,0.)*5.)),0.); }
 )GLSL";
 
+// Split-sum GGX BRDF integration LUT (256x256 RG16F), baked once at startup.
+static const char *FS_BRDF = R"GLSL(
+in vec2 q; out vec4 o;
+const float PI=3.14159265;
+float vdc(uint b){ b=(b<<16u)|(b>>16u); b=((b&0x55555555u)<<1u)|((b&0xAAAAAAAAu)>>1u); b=((b&0x33333333u)<<2u)|((b&0xCCCCCCCCu)>>2u); b=((b&0x0F0F0F0Fu)<<4u)|((b&0xF0F0F0F0u)>>4u); b=((b&0x00FF00FFu)<<8u)|((b&0xFF00FF00u)>>8u); return float(b)*2.3283064365386963e-10; }
+vec2 ham(uint i,uint n){ return vec2(float(i)/float(n),vdc(i)); }
+vec3 ggxSample(vec2 Xi,float rough){
+  float a=rough*rough, phi=2.*PI*Xi.x, cosT=sqrt((1.-Xi.y)/(1.+(a*a-1.)*Xi.y)), sinT=sqrt(max(1.-cosT*cosT,0.));
+  return vec3(cos(phi)*sinT,sin(phi)*sinT,cosT);
+}
+float gSchlick(float ndv,float k){ return ndv/(ndv*(1.-k)+k); }
+float gSmith(float ndv,float ndl,float r){ float k=(r*r)*.5; return gSchlick(ndv,k)*gSchlick(ndl,k); }
+void main(){
+  float ndv=max(q.x,1e-4), rough=max(q.y,1e-3);
+  vec3 V=vec3(sqrt(max(1.-ndv*ndv,0.)),0.,ndv);
+  float A=0.,B=0.; const uint N=64u;
+  for(uint i=0u;i<N;i++){
+    vec3 H=ggxSample(ham(i,N),rough); vec3 L=normalize(2.*dot(V,H)*H-V);
+    float ndl=max(L.z,0.), ndh=max(H.z,0.), vdh=max(dot(V,H),0.);
+    if(ndl>0.){ float G=gSmith(ndv,ndl,rough), Gv=(G*vdh)/max(ndh*ndv,1e-4), Fc=pow(1.-vdh,5.); A+=(1.-Fc)*Gv; B+=Fc*Gv; }
+  }
+  o=vec4(A/float(N),B/float(N),0.,1.);
+}
+)GLSL";
+
+// Dynamic procedural HDRI environment cubemap (sky + clouds + Mie sun + Manhattan horizon + street bounce).
+static const char *FS_ENV_GEN = R"GLSL(
+in vec2 q; out vec4 o; uniform int uFace;
+vec3 faceDir(int f,vec2 u){
+  vec2 p=u*2.-1.;
+  if(f==0) return normalize(vec3( 1.,-p.y,-p.x));
+  if(f==1) return normalize(vec3(-1.,-p.y, p.x));
+  if(f==2) return normalize(vec3( p.x, 1., p.y));
+  if(f==3) return normalize(vec3( p.x,-1.,-p.y));
+  if(f==4) return normalize(vec3( p.x,-p.y, 1.));
+  return normalize(vec3(-p.x,-p.y,-1.));
+}
+float dens(vec2 p){ vec2 w=vec2(texture(uNoise,p*.7+.31).g,texture(uNoise,p*.7+.77).g)-.5; return texture(uNoise,p+w*.05).r*.72+texture(uNoise,p*3.1+w*.12+.4).r*.28; }
+void main(){
+  vec3 d=faceDir(uFace,q);
+  vec3 c=skyCol(vec3(d.x,max(d.y,0.),d.z));
+  float s=dot(d,uSky.xyz), mu=max(s,0.);
+  if(d.y>.004){
+    vec2 p=d.xz/(d.y+.11), e=normalize(uSky.xz+1e-5);
+    float ci=texture(uNoise,vec2(dot(p,vec2(.8,.6))*.012,dot(p,vec2(-.6,.8))*.060)+uTime*.0002).r;
+    c=mix(c,uPal[12].rgb*.74+uPal[14].rgb*.53*mu*mu,smoothstep(.52,.80,ci)*.34*smoothstep(.05,.3,d.y));
+    vec2 u=p*.046+vec2(uTime*.0006,.17);
+    float n=dens(u)+uCloud*.32, n2=dens(u+e*.011)+uCloud*.32;
+    float cl=smoothstep(.515,.625,n)*smoothstep(.015,.13,d.y);
+    float lit=clamp(.5+(n-n2)*5.5,0.,1.)*mix(1.,.62,smoothstep(.60,.80,n))*(1.-.55*uCloud);
+    vec3 cc=mix(uPal[13].rgb,uPal[12].rgb,lit)+uPal[14].rgb*pow(mu,6.)*(1.-.6*cl)*(1.-uCloud);
+    c=mix(c,mix(cc,hazeCol(d),smoothstep(.22,.03,d.y)*.7),cl*.90);
+  }
+  c+=min(uPal[15].rgb,vec3(18.))*smoothstep(.9965,.9996,s)*(1.-uCloud);
+  // Subtle Midtown horizon skyline band & night glow
+  float az=atan(d.z,d.x)*10., id=floor(az), top=.06+.24*h11(id+3.);
+  float b=1.-smoothstep(top-.015,top+.015,d.y);
+  vec2 g=vec2(fract(az)*4.,d.y*28.), f=abs(fract(g)-.5);
+  float win=smoothstep(.36,.28,max(f.x,f.y)), lit=step(1.-uHomes*.45,h21(floor(g)+id));
+  vec3 bc=mix(vec3(.13,.10,.09),vec3(.21,.18,.17),h11(id))*uPal[16].w;
+  bc=mix(bc,vec3(.07,.09,.13)*uPal[16].w,win*.65);
+  bc*=.65+.70*max(dot(normalize(d.xz+1e-4),-normalize(uSky.xz+1e-5)),0.);
+  bc+=vec3(.60,.38,.20)*uGain*mix(uHomes*.10,win*lit*.55,.85);
+  c=mix(c,bc,b*smoothstep(-.08,.02,d.y));
+  if(d.y<0.){
+    vec3 gnd=uPal[16].rgb+uPal[17].rgb*uNight*.22;
+    c=mix(c,gnd,smoothstep(0.,-.18,d.y));
+  }
+  c=mix(c,hazeCol(d),uFog.w*exp(-abs(d.y)*5.));
+  o=vec4(clamp(c,vec3(0.),vec3(28.)),1.);
+}
+)GLSL";
+
+// GGX prefilter convolution (mips 0..4) and cosine-weighted diffuse irradiance (mip 5) for the HDRI cubemap.
+static const char *FS_ENV_PREF = R"GLSL(
+in vec2 q; out vec4 o; uniform samplerCube uEnvRaw; uniform int uFace; uniform float uRough;
+const float PI=3.14159265;
+vec3 faceDir(int f,vec2 u){
+  vec2 p=u*2.-1.;
+  if(f==0) return normalize(vec3( 1.,-p.y,-p.x));
+  if(f==1) return normalize(vec3(-1.,-p.y, p.x));
+  if(f==2) return normalize(vec3( p.x, 1., p.y));
+  if(f==3) return normalize(vec3( p.x,-1.,-p.y));
+  if(f==4) return normalize(vec3( p.x,-p.y, 1.));
+  return normalize(vec3(-p.x,-p.y,-1.));
+}
+float vdc(uint b){ b=(b<<16u)|(b>>16u); b=((b&0x55555555u)<<1u)|((b&0xAAAAAAAAu)>>1u); b=((b&0x33333333u)<<2u)|((b&0xCCCCCCCCu)>>2u); b=((b&0x0F0F0F0Fu)<<4u)|((b&0xF0F0F0F0u)>>4u); b=((b&0x00FF00FFu)<<8u)|((b&0xFF00FF00u)>>8u); return float(b)*2.3283064365386963e-10; }
+vec2 ham(uint i,uint n){ return vec2(float(i)/float(n),vdc(i)); }
+void main(){
+  vec3 N=faceDir(uFace,q);
+  if(uRough<.005){ o=vec4(textureLod(uEnvRaw,N,0.).rgb,1.); return; }
+  vec3 up=abs(N.z)<.999?vec3(0.,0.,1.):vec3(1.,0.,0.);
+  vec3 T=normalize(cross(up,N)), B=cross(N,T);
+  if(uRough>.98){                                  // cosine-weighted diffuse irradiance into mip 5
+    vec3 sum=vec3(0.); const uint N_IRR=32u;
+    for(uint i=0u;i<N_IRR;i++){
+      vec2 Xi=ham(i,N_IRR); float phi=2.*PI*Xi.x, r=sqrt(Xi.y), z=sqrt(max(1.-Xi.y,0.));
+      vec3 L=normalize(T*(cos(phi)*r)+B*(sin(phi)*r)+N*z);
+      sum+=textureLod(uEnvRaw,L,3.).rgb;
+    }
+    o=vec4(sum/float(N_IRR),1.); return;
+  }
+  float a=uRough*uRough, a2=a*a;
+  vec3 pref=vec3(0.); float tot=0.; const uint N_GGX=24u;
+  float saTexel=4.*PI/(6.*128.*128.);
+  for(uint i=0u;i<N_GGX;i++){
+    vec2 Xi=ham(i,N_GGX); float phi=2.*PI*Xi.x, cosT=sqrt((1.-Xi.y)/(1.+(a2-1.)*Xi.y)), sinT=sqrt(max(1.-cosT*cosT,0.));
+    vec3 H=normalize(T*(cos(phi)*sinT)+B*(sin(phi)*sinT)+N*cosT);
+    vec3 L=normalize(2.*dot(N,H)*H-N);
+    float ndl=max(dot(N,L),0.);
+    if(ndl>0.){
+      float ndh=max(dot(N,H),0.), dd=ndh*ndh*(a2-1.)+1., D=a2/(PI*dd*dd), pdf=D*ndh/(4.*max(ndh,1e-4))+1e-4;
+      float saSample=1./(float(N_GGX)*pdf+1e-4), mip=clamp(.5*log2(saSample/saTexel),0.,5.);
+      pref+=textureLod(uEnvRaw,L,mip).rgb*ndl; tot+=ndl;
+    }
+  }
+  o=vec4(pref/max(tot,1e-4),1.);
+}
+)GLSL";
+
 static const char *VS_PART = R"GLSL(
 layout(location=0) in vec4 aPS; layout(location=1) in vec4 aCol; layout(location=2) in vec2 aQ; layout(location=3) in vec2 aK;
 uniform mat4 uVP; out vec4 vC; out vec2 vQ; flat out vec2 vK; flat out float vS; out vec3 vP; out vec3 vL;
@@ -1285,26 +1574,36 @@ in vec2 vQ; in vec3 vC; out vec4 o; void main(){ float a=(1.-abs(vQ.x))*smoothst
 )GLSL";
 
 static const char *FS_LINZ = R"GLSL(
+#ifdef WEBGL2
+out vec4 o; uniform sampler2D uDepth; uniform mat4 uP; void main(){ ivec2 sz=textureSize(uDepth,0); o=vec4(uP[3][2]/(texelFetch(uDepth,min(ivec2(gl_FragCoord.xy)*2,sz-1),0).r*2.-1.+uP[2][2])); }
+#else
 out vec4 o; uniform sampler2DMS uDepth; uniform mat4 uP; void main(){ o=vec4(uP[3][2]/(texelFetch(uDepth,ivec2(gl_FragCoord.xy)*2,0).r*2.-1.+uP[2][2])); }        // half-size view depth
+#endif
 )GLSL";
-// Reflections on wet streets and water: follows the mirrored ray through the picture itself, half size. What it cannot find there comes from the sky and the
-// stand-in canyon.
+// Reflections on wet streets and water: follows the mirrored ray through the picture itself, half size. Missed rays fall back smoothly to the prefiltered HDRI cubemap.
 static const char *FS_SSR = R"GLSL(
-in vec2 q; out vec4 o; uniform sampler2D uTex,uZ; uniform mat4 uVP; uniform vec3 uRight,uUp,uFwd;
+in vec2 q; out vec4 o; uniform sampler2D uTex,uZ; uniform samplerCube uEnv; uniform mat4 uVP; uniform vec3 uRight,uUp,uFwd; uniform int uSteps;
 vec3 at(vec2 u,float z){ return uCam+(uFwd+uRight*(u.x*2.-1.)+uUp*(u.y*2.-1.))*z; }
-void main(){ float m=textureLod(uTex,q,0.).a; if(m<.004){ o=vec4(0.); return; } float z=texelFetch(uZ,ivec2(gl_FragCoord.xy),0).r; vec3 p=at(q,z),V=normalize(uCam-p); float d=length(uCam-p); ivec2 t4=ivec2(gl_FragCoord.xy)&3; int b4=(t4.x^t4.y)&1,c4=t4.y&1,d4=((t4.x^t4.y)>>1)&1,e4=t4.y>>1; vec2 r=(vec2(b4*8+c4*4+d4*2+e4,e4*8+d4*4+c4*2+b4)+h21(gl_FragCoord.xy+7.))/16.;      // sixteen directions in every 4 x 4 pixels, which the pass that adds the reflections averages
+void main(){ float m=textureLod(uTex,q,0.).a; if(m<.004){ o=vec4(0.); return; } float z=texelFetch(uZ,ivec2(gl_FragCoord.xy),0).r; vec3 p=at(q,z),V=normalize(uCam-p); float d=length(uCam-p);
+  float j1=ign(gl_FragCoord.xy), j2=ign(gl_FragCoord.xy+vec2(17.3,31.7)); vec2 r=vec2(j1,j2);
   vec3 n; float rg;
   if(p.y<-1.2){ vec4 w=river(p.xz,.55+.25*uRain); n=normalize(vec3(-w.x,1.,-w.y)); rg=sqrt(w.z)*.8; }      // open water
   else { vec3 k=pools(p.xz); float g=nsl(p.xz*1.7,0.); vec2 b=(vec2(texture(uNoise,p.xz*2.3).b,texture(uNoise,p.zx*2.3+.4).b)-.5)*.16*(1.-k.y)/(1.+d*.05); if(uRain>.02) b+=dropRings(p.xz,.42,1.7)*.07*uRain*k.y/(1.+d*.12); n=normalize(vec3(b.x,1.,b.y)); rg=mix(mix(.20,.10+.05*g,min(k.x*1.6,1.)),.006,k.y); }
-  vec3 f=normalize(vec3(-V.x,0.,-V.z)+1e-5); n=normalize(n+f*(r.x-.5)*rg*1.2+cross(f,vec3(0,1,0))*(r.y-.5)*rg*.22);                   // roughness smears along the line of sight, which is what draws lamps out into long streaks
-  vec3 R=reflect(-V,n); if(R.y<.01) R=normalize(vec3(R.x,.01,R.z)); vec3 c=envAt(R,.12,p.y+1.); float t=.12+z*.012,s0=0.,L=0.; bool hit=false,hid=false; float grow=1.24+.06*r.x;
-  for(int i=0;i<26;i++){ vec3 w=p+R*t; vec4 h=uVP*vec4(w,1.); if(h.w<.1) break; vec2 u=h.xy/h.w*.5+.5; if(min(u.x,u.y)<0.||max(u.x,u.y)>1.) break; float zz=textureLod(uZ,u,0.).r,dz=h.w-zz; if(dz>0.&&dz<.6+(t-s0)*1.5){ hit=true; L=t; break; } hid=hid||dz>0.; s0=t; t=t*grow+.10; if(t>900.) break; }
-  if(hit){ float a=s0,b=L; for(int i=0;i<5;i++){ float mt=(a+b)*.5; vec4 h=uVP*vec4(p+R*mt,1.); vec2 u=h.xy/h.w*.5+.5; if(h.w>textureLod(uZ,u,0.).r) b=mt; else a=mt; } vec4 h=uVP*vec4(p+R*b,1.); vec2 u=h.xy/h.w*.5+.5; vec2 e=smoothstep(vec2(0.),vec2(.06,.10),min(u,1.-u)); float sp=rg*b/(z+b*.6)*uRes.y*1.5; float ml=clamp(log2(max(sp,1.)),0.,5.); vec3 k=textureLod(uTex,u+(r.yx-.5)*exp2(ml)*.6/uRes,ml).rgb; float l=lum(k)*uExp; k*=min(1.+uNight*4.5*smoothstep(.06,.5,l),mix(6.,1.5,smoothstep(.01,.10,rg))/max(l,1e-3)); c=mix(c,k,e.x*e.y); }        // signs are far brighter than a picture can show: their reflections say so
-  else if(hid) c*=mix(.85,.40,uNight);           // lost behind something close: most likely a dark wall, not open sky
+  vec3 f=normalize(vec3(-V.x,0.,-V.z)+1e-5); n=normalize(n+f*(r.x-.5)*rg*1.15+cross(f,vec3(0,1,0))*(r.y-.5)*rg*.24);                   // roughness smears along the line of sight, drawing street lamps into realistic rain streaks
+  vec3 R=reflect(-V,n); if(R.y<.01) R=normalize(vec3(R.x,.01,R.z));
+  vec3 c=uIblMix>.01?textureLod(uEnv,R,clamp(rg*4.5,0.,4.)).rgb:envAt(R,.12,p.y+1.);
+  float t=.10+z*.011,s0=0.,L=0.; bool hit=false,hid=false; int steps=clamp(uSteps,12,36); float grow=mix(1.26,1.18,float(steps-12)/24.)+.04*r.x;
+  for(int i=0;i<steps;i++){ vec3 w=p+R*t; vec4 h=uVP*vec4(w,1.); if(h.w<.1) break; vec2 u=h.xy/h.w*.5+.5; if(min(u.x,u.y)<0.||max(u.x,u.y)>1.) break; float zz=textureLod(uZ,u,0.).r,dz=h.w-zz; if(dz>0.&&dz<.55+(t-s0)*1.35){ hit=true; L=t; break; } hid=hid||dz>0.; s0=t; t=t*grow+.09; if(t>900.) break; }
+  if(hit){ float a=s0,b=L; for(int i=0;i<5;i++){ float mt=(a+b)*.5; vec4 h=uVP*vec4(p+R*mt,1.); vec2 u=h.xy/h.w*.5+.5; if(h.w>textureLod(uZ,u,0.).r) b=mt; else a=mt; } vec4 h=uVP*vec4(p+R*b,1.); vec2 u=h.xy/h.w*.5+.5; vec2 e=smoothstep(vec2(0.),vec2(.08,.12),min(u,1.-u)); float sp=rg*b/(z+b*.6)*uRes.y*1.4; float ml=clamp(log2(max(sp,1.)),0.,5.); vec3 k=textureLod(uTex,u+(r.yx-.5)*exp2(ml)*.55/uRes,ml).rgb; float l=lum(k)*uExp; k*=min(1.+uNight*3.8*smoothstep(.08,.55,l),mix(6.,1.6,smoothstep(.01,.10,rg))/max(l,1e-3)); float edge=e.x*e.y*smoothstep(900.,650.,b); c=mix(c,k,edge); }
+  else if(hid) c*=mix(.82,.38,uNight);           // lost behind something close: most likely a dark wall, not open sky
   o=vec4(c*m,m); }
 )GLSL";
 static const char *FS_SSRMIX = R"GLSL(
+#ifdef WEBGL2
+in vec2 q; out vec4 o; uniform sampler2D uSsr,uZ; void main(){ vec2 e=1./vec2(textureSize(uSsr,0)); float z=texture(uZ,q).r; vec4 s=vec4(0.); float w=1e-4; for(int y=0;y<4;y++)for(int x=0;x<4;x++){ vec2 u=q+(vec2(x,y)-1.5)*1.25*e; vec4 t=texture(uSsr,u); float k=step(.004,t.a)/((1.+abs(texture(uZ,u).r-z)*.6)*(1.+lum(t.rgb)*uExp*.35)); s+=t*k; w+=k; } if(s.a<1e-4) discard; o=vec4(s.rgb/max(w,1e-4),0.); }
+#else
 in vec2 q; out vec4 o; uniform sampler2D uTex,uSsr,uZ; void main(){ float m=textureLod(uTex,q,0.).a; if(m<.004) discard; vec2 e=1./vec2(textureSize(uSsr,0)); float z=texture(uZ,q).r; vec4 s=vec4(0.); float w=1e-4; for(int y=0;y<4;y++)for(int x=0;x<4;x++){ vec2 u=q+(vec2(x,y)-1.5)*1.25*e; vec4 t=texture(uSsr,u); float k=step(.004,t.a)/((1.+abs(texture(uZ,u).r-z)*.6)*(1.+lum(t.rgb)*uExp*.35)); s+=t*k; w+=k; } o=vec4(s.rgb/max(s.a,1e-4)*m,0.); }
+#endif
 )GLSL";
 // Light scattered by the air between the eye and what it sees, half size: halos around lamps and the beams of headlights. uL: place and beam (cosine of its
 // half angle, 0 all round), colour, direction of each of the strongest lights in view.
@@ -1323,43 +1622,233 @@ static const char *FS_METER = R"GLSL(
 in vec2 q; out vec4 o; uniform sampler2D uTex,uZ; uniform float uRate; void main(){ float s=0.,w=0.; for(int y=0;y<11;y++)for(int x=0;x<17;x++){ vec2 u=(vec2(x,y)+.5)/vec2(17.,11.),c=u-vec2(.5,.42); float k=exp(-dot(c,c)*5.)*(texture(uZ,u).r>3000.?.25:1.); s+=k*log2(clamp(lum(textureLod(uTex,u,0.).rgb)*uExp,.006,2.5)); w+=k; }
   float want=exp2(clamp((log2(mix(.185,.074,uNight))-s/w)*mix(.42,.30,uNight),-.55,mix(.55,.70,uNight))); if(!(want>.05&&want<20.)) want=1.; float m=s/w; if(!(abs(m)<50.)) m=0.; o=vec4(want,m,0.,clamp(uRate,0.,1.)); }
 )GLSL";
+// Ground-Truth Horizon-Based Ambient Occlusion (GTAO) + 8-step view-space sun contact shadows.
+// Output: R = GTAO visibility, G = normalized depth for bilateral blur, B = sun contact shadow visibility.
 static const char *FS_AO = R"GLSL(
-in vec2 q; out vec4 o; uniform sampler2D uZ; uniform mat4 uP;
-vec3 pos(vec2 u){ u=floor(u*uRes); float z=texture(uZ,(u+.5)/uRes).r; u=(u+.25)/uRes; return vec3((u*2.-1.)*z/vec2(uP[0][0],uP[1][1]),-z); }      // rebuilt where the depth was taken, else flat ground shades itself in bands
-void main(){ vec3 p=pos(q); if(-p.z>120.){ o=vec4(1); return; } vec2 e=1./uRes; vec3 a=pos(q+vec2(e.x,0))-p,b=p-pos(q-vec2(e.x,0)),c=pos(q+vec2(0,e.y))-p,d=p-pos(q-vec2(0,e.y)); vec3 dx=abs(a.z)<abs(b.z)?a:b,dy=abs(c.z)<abs(d.z)?c:d; vec3 n=normalize(cross(dx,dy));
-  float R=.80, occ=0.; vec2 g=mod(gl_FragCoord.xy,4.); float ph=(g.x+g.y*4.)*.3927+mod(g.x*7.+g.y*3.,5.); float sr=min(R*uP[1][1]*.5/max(-p.z,.3),.16);
-  for(int i=0;i<12;i++){ float t=(float(i)+.5)/12.; float an=ph+float(i)*2.39996; vec2 u=q+vec2(cos(an)*uRes.y/uRes.x,sin(an))*sr*sqrt(t); vec3 v=pos(u)-p; float l=length(v); occ+=max(dot(n,v)/(l+1e-4)-.09,0.)*smoothstep(R*1.6,R*.2,l); }
-  float ao=clamp(1.-occ/12.*2.2,0.,1.); o=vec4(mix(ao,1.,smoothstep(50.,110.,-p.z)),-p.z/120.,0.,1.); }
+in vec2 q; out vec4 o; uniform sampler2D uZ; uniform mat4 uP; uniform vec3 uSunV; uniform vec2 uAoQ;
+vec3 pos(vec2 u){ u=floor(u*uRes); float z=texture(uZ,(u+.5)/uRes).r; u=(u+.25)/uRes; return vec3((u*2.-1.)*z/vec2(uP[0][0],uP[1][1]),-z); }
+vec2 projUV(vec3 vp){ return (vp.xy*vec2(uP[0][0],uP[1][1])/max(-vp.z,1e-4))*.5+.5; }
+void main(){
+  vec3 p=pos(q); float z=-p.z;
+  if(z>120.){ o=vec4(1.,1.,1.,1.); return; }
+  vec2 e=1./uRes;
+  vec3 a=pos(q+vec2(e.x,0))-p, b=p-pos(q-vec2(e.x,0)), c=pos(q+vec2(0,e.y))-p, d=p-pos(q-vec2(0,e.y));
+  vec3 dx=abs(a.z)<abs(b.z)?a:b, dy=abs(c.z)<abs(d.z)?c:d;
+  vec3 n=normalize(cross(dx,dy)), V=normalize(-p);
+  float ao=1.;
+  int slices=clamp(int(uAoQ.x+.5),0,4);
+  if(slices>0){
+    float R=clamp(1.15+z*.025,1.15,2.35), invR2=1./(R*R), asp=uRes.y/uRes.x;
+    float sr=clamp(R*uP[1][1]*.5/max(z,.35),.008,.22);
+    float ph=ign(gl_FragCoord.xy), jit=ign(gl_FragCoord.xy+vec2(23.1,11.7));
+    float vis=0.;
+    for(int s=0;s<slices;s++){
+      float phi=(float(s)+ph)*(PI/float(slices));
+      vec2 dir=vec2(cos(phi)*asp,sin(phi));
+      vec3 sDir=vec3(cos(phi),sin(phi),0.);
+      vec3 ortho=sDir-V*dot(sDir,V), axis=normalize(cross(ortho,V));
+      vec3 projN=n-axis*dot(n,axis);
+      float pLen=length(projN);
+      float cosN=clamp(dot(projN,V)/max(pLen,1e-4),-1.,1.);
+      float nAng=sign(dot(projN,ortho))*acos(cosN);
+      float c1=-1., c2=-1.;
+      for(int st=0;st<4;st++){
+        float t=(float(st)+.20+.80*jit)*.25, f=mix(t,t*t,.45);
+        vec2 off=dir*(sr*max(f,.06));
+        vec3 v1=pos(q+off)-p; float l1=dot(v1,v1);
+        if(l1>1e-5){ float il=inversesqrt(l1), h=dot(v1,V)*il, fo=clamp(1.-l1*invR2,0.,1.); c1=max(c1,mix(-1.,h,fo)); }
+        vec3 v2=pos(q-off)-p; float l2=dot(v2,v2);
+        if(l2>1e-5){ float il=inversesqrt(l2), h=dot(v2,V)*il, fo=clamp(1.-l2*invR2,0.,1.); c2=max(c2,mix(-1.,h,fo)); }
+      }
+      float h1=nAng+max(-acos(clamp(c2,-1.,1.))-nAng,-PI*.5);
+      float h2=nAng+min( acos(clamp(c1,-1.,1.))-nAng, PI*.5);
+      float arc=.25*((-cos(2.*h1-nAng)+cos(nAng)+2.*h1*sin(nAng))+(-cos(2.*h2-nAng)+cos(nAng)+2.*h2*sin(nAng)));
+      vis+=pLen*clamp(arc,0.,1.);
+    }
+    ao=clamp(vis/float(slices),0.,1.);
+    ao=pow(ao,1.65);
+    ao=mix(ao,1.,smoothstep(60.,115.,z));
+  }
+  float cSh=1.;
+  if(uAoQ.y>.5&&uSunCol.y>.015&&z<75.&&dot(n,uSunV)>.05){
+    float rayL=clamp(z*.036,.16,1.35), jit=ign(gl_FragCoord.xy+vec2(41.7,7.3)), hit=0.;
+    vec3 o0=p+n*.012;
+    for(int i=0;i<10;i++){
+      float t=(float(i)+jit)/10.;
+      vec3 sp=o0+uSunV*(rayL*t);
+      if(-sp.z<.2) break;
+      vec2 suv=projUV(sp);
+      if(min(suv.x,suv.y)<.005||max(suv.x,suv.y)>.995) break;
+      float sz=textureLod(uZ,suv,0.).r, dz=(-sp.z)-sz;
+#ifdef WEBGL2
+      float thLo=.015+.0032*z, thHi=.30+.015*z;
+#else
+      float thLo=.007+.0022*z, thHi=.28+.014*z;
+#endif
+      if(dz>thLo&&dz<thHi){ hit=max(hit,(1.-t*.55)*smoothstep(thHi,thLo,dz)); }
+    }
+    cSh=1.-hit*.78*(1.-smoothstep(50.,75.,z));
+  }
+  o=vec4(ao,z/120.,cSh,1.);
+}
 )GLSL";
 static const char *FS_BLUR = R"GLSL(
-in vec2 q; out vec4 o; uniform sampler2D uTex,uZ; uniform vec3 uSunS;
-float rays(vec2 u){ vec2 d=uSunS.xy-u; float g=0.,jt=h21(gl_FragCoord.xy); for(int i=0;i<16;i++){ vec2 v=u+d*(float(i)+jt)/16.*.85; if(v.x<0.||v.y<0.||v.x>=1.||v.y>=1.) break; g+=step(3000.,texture(uZ,v).r)*(1.-float(i)/21.); } vec2 a=d*vec2(uRes.x/uRes.y,1.); return g/16.*exp(-dot(a,a)*2.2); }      // open sky between this pixel and the sun
-void main(){ vec2 e=1./uRes; float z=texture(uTex,q).g,s=0.,w=1e-4; for(int y=-2;y<2;y++)for(int x=-2;x<2;x++){ vec2 t=texture(uTex,q+(vec2(x,y)+.5)*e).rg; float k=.02+max(0.,1.-abs(t.g-z)/(.004+z*.06)); s+=t.r*k; w+=k; } o=vec4(s/w,uSunS.z>0.?rays(q):0.,0.,1.); }
+in vec2 q; out vec4 o; uniform sampler2D uTex,uZ; uniform vec3 uSunS; uniform float uShafts;
+float rays(vec2 u){
+  int N=clamp(int(uShafts+.5),0,24); if(N<=0) return 0.;
+  vec2 d=uSunS.xy-u; float g=0., jt=ign(gl_FragCoord.xy), invN=1./float(N);
+  for(int i=0;i<N;i++){ vec2 v=u+d*(float(i)+jt)*invN*.86; if(v.x<0.||v.y<0.||v.x>=1.||v.y>=1.) break; g+=step(3000.,texture(uZ,v).r)*(1.-float(i)/(float(N)*1.28)); }
+  vec2 a=d*vec2(uRes.x/uRes.y,1.); return g*invN*exp(-dot(a,a)*2.0);
+}
+void main(){
+  vec2 e=1./uRes; vec4 c0=texture(uTex,q); float z=c0.g, sA=0., sC=0., wA=1e-4, wC=1e-4;
+  for(int y=-2;y<2;y++)for(int x=-2;x<2;x++){
+    vec3 t=texture(uTex,q+(vec2(x,y)+.5)*e).rgb;
+    float k=.012+max(0.,1.-abs(t.g-z)/(.003+z*.05));
+    sA+=t.r*k; wA+=k;
+    if(x>=-1&&x<=0&&y>=-1&&y<=0){ sC+=t.b*k; wC+=k; }
+  }
+  o=vec4(sA/wA,uSunS.z>0.?rays(q):0.,sC/wC,1.);
+}
 )GLSL";
+// 13-tap CoD:AW Karis-averaged downsample with physically-calibrated soft-knee HDR threshold (> 1.05).
 static const char *FS_DOWN = R"GLSL(
-in vec2 q; out vec4 o; uniform sampler2D uTex; uniform float uFirst; void main(){ vec2 e=1./vec2(textureSize(uTex,0)); vec3 c=vec3(0); float w=0.; for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){ vec3 t=min(textureLod(uTex,q+vec2(x,y)*e*mix(1.5,1.9,uFirst),0.).rgb,vec3(40.)); float k=uFirst>.5?1./(1.+max(t.r,max(t.g,t.b))):1.; c+=t*k; w+=k; } c/=w; if(uFirst>.5){ float l=max(c.r,max(c.g,c.b))*uExp/.94; c*=smoothstep(1.5,3.6,l); } o=vec4(c,1.); }
+in vec2 q; out vec4 o; uniform sampler2D uTex,uMeter; uniform float uFirst;
+vec3 tap(vec2 u){ return min(textureLod(uTex,u,0.).rgb,vec3(40.)); }
+float karis(vec3 c){ return 1./(1.+lum(c)); }
+void main(){
+  vec2 e=1./vec2(textureSize(uTex,0));
+  vec3 a=tap(q+vec2(-2., 2.)*e), b=tap(q+vec2( 0., 2.)*e), c=tap(q+vec2( 2., 2.)*e);
+  vec3 d=tap(q+vec2(-2., 0.)*e), E=tap(q),                 f=tap(q+vec2( 2., 0.)*e);
+  vec3 g=tap(q+vec2(-2.,-2.)*e), h=tap(q+vec2( 0.,-2.)*e), i=tap(q+vec2( 2.,-2.)*e);
+  vec3 j=tap(q+vec2(-1., 1.)*e), k=tap(q+vec2( 1., 1.)*e), l=tap(q+vec2(-1.,-1.)*e), m=tap(q+vec2( 1.,-1.)*e);
+  vec3 col;
+  if(uFirst>.5){
+    vec3 g0=(a+b+d+E)*.25, g1=(b+c+E+f)*.25, g2=(d+E+g+h)*.25, g3=(E+f+h+i)*.25, g4=(j+k+l+m)*.25;
+    float w0=karis(g0)*.125, w1=karis(g1)*.125, w2=karis(g2)*.125, w3=karis(g3)*.125, w4=karis(g4)*.5;
+    col=(g0*w0+g1*w1+g2*w2+g3*w3+g4*w4)/max(w0+w1+w2+w3+w4,1e-5);
+    float ex=uExp*texelFetch(uMeter,ivec2(0),0).r;
+    float br=max(col.r,max(col.g,col.b))*ex, th=mix(1.24,1.14,uNight), kn=.52;
+    float rq=clamp(br-(th-kn),0.,2.*kn); rq=(rq*rq)/(4.*kn+1e-4);
+    col*=max(rq,br-th)/max(br,1e-4);
+  } else {
+    col=E*.125+(a+c+g+i)*.03125+(b+d+f+h)*.0625+(j+k+l+m)*.125;
+  }
+  o=vec4(max(col,vec3(0.)),1.);
+}
 )GLSL";
 static const char *FS_UP = R"GLSL(
 in vec2 q; out vec4 o; uniform sampler2D uTex; void main(){ vec2 e=1./vec2(textureSize(uTex,0)); vec3 c=texture(uTex,q).rgb*4.; c+=(texture(uTex,q+vec2(e.x,0)).rgb+texture(uTex,q-vec2(e.x,0)).rgb+texture(uTex,q+vec2(0,e.y)).rgb+texture(uTex,q-vec2(0,e.y)).rgb)*2.; c+=texture(uTex,q+e).rgb+texture(uTex,q-e).rgb+texture(uTex,q+vec2(e.x,-e.y)).rgb+texture(uTex,q+vec2(-e.x,e.y)).rgb; o=vec4(c/16.,1.); }
 )GLSL";
 static const char *FS_POST = R"GLSL(
-in vec2 q; out vec4 o; uniform sampler2D uTex,uBloom,uAO,uZ,uMeter; uniform sampler2DMS uDepth; uniform vec3 uSunS; uniform float uVhs,uDof,uFocus,uFade,uSat,uNear,uFar;
-float lin(vec2 u){ ivec2 sz=textureSize(uDepth); float z=texelFetch(uDepth,clamp(ivec2(u*vec2(sz)),ivec2(0),sz-1),0).r*2.-1.; return 2.*uNear*uFar/(uFar+uNear-z*(uFar-uNear)); }
-vec3 scene(vec2 u){ vec3 c=textureLod(uTex,u,0.).rgb; return c*mix(1.,texture(uAO,u).r,.90-.55*smoothstep(.35,1.4,lum(c)*uExp)); }        // occlusion mostly dims ambient light
-vec3 aces(vec3 x){ return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.); }
+in vec2 q; out vec4 o; uniform sampler2D uTex,uBloom,uAO,uZ,uMeter;
+#ifdef WEBGL2
+uniform sampler2D uDepth;
+float rawZ(vec2 u){ ivec2 sz=textureSize(uDepth,0); return texelFetch(uDepth,clamp(ivec2(u*vec2(sz)),ivec2(0),sz-1),0).r; }
+#else
+uniform sampler2DMS uDepth;
+float rawZ(vec2 u){ ivec2 sz=textureSize(uDepth); return texelFetch(uDepth,clamp(ivec2(u*vec2(sz)),ivec2(0),sz-1),0).r; }
+#endif
+uniform mat4 uCurToPrev; uniform vec3 uSunS; uniform float uVhs,uDof,uFocus,uFade,uSat,uNear,uFar,uTone,uMBlur;
+float linFromRaw(float r){ float z=r*2.-1.; return 2.*uNear*uFar/(uFar+uNear-z*(uFar-uNear)); }
+float lin(vec2 u){ return linFromRaw(rawZ(u)); }
+vec3 multiBounceAO(float ao,vec3 alb){
+  vec3 a=2.0404*alb-.3324, b=-4.7951*alb+.6417, c=2.7552*alb+.6903;
+  return max(vec3(ao),((ao*a+b)*ao+c)*ao);
+}
+vec3 scene(vec2 u){
+  vec3 c=textureLod(uTex,u,0.).rgb;
+  vec3 aoT=texture(uAO,u).rgb;
+  float l=lum(c)*uExp;
+  vec3 albA=clamp(c/(max(c.r,max(c.g,c.b))+1e-3)*.70,vec3(.06),vec3(.88));
+  vec3 mb=mix(vec3(aoT.r),multiBounceAO(aoT.r,albA),.60);
+  vec3 mbAO=mix(vec3(1.),mb,uAoStr*(.95-.52*smoothstep(.45,1.8,l)));
+  float cSh=mix(1.,aoT.b,uContactStr*(1.-smoothstep(.95,2.5,l))*(1.-uNight*.70));
+  return c*mbAO*cSh;
+}
+// Troy Sobotka AgX with inset/outset matrices and Punchy filmic contrast look (returns linear display RGB).
+vec3 agxCurve(vec3 x){ vec3 x2=x*x, x4=x2*x2; return 15.5*x4*x2-40.14*x4*x+31.96*x4-6.868*x2*x+.4298*x2+.1191*x-.00232; }
+vec3 agx(vec3 val){
+  const mat3 M=mat3(.84247906,.04232824,.04237565, .07843360,.87846864,.07843360, .07922375,.07916613,.87914297);
+  const mat3 MI=mat3(1.19687901,-.05289685,-.05297164, -.09802088,1.15190313,-.09804345, -.09902974,-.09896118,1.15107367);
+  val=M*max(val,vec3(1e-10));
+  val=clamp((log2(val)+12.47393)/16.5,0.,1.);
+  val=agxCurve(val);
+  val=pow(max(val,vec3(0.)),vec3(1.28));
+  float l=dot(val,vec3(.2126,.7152,.0722));
+  val=l+(val-l)*1.30;
+  val=MI*val;
+  return pow(clamp(val,0.,1.),vec3(2.2));
+}
+// Stephen Hill fitted ACES RRT+ODT (linear output).
+vec3 acesFitted(vec3 v){
+  const mat3 M1=mat3(.59719,.07600,.02840, .35458,.90834,.13383, .04823,.01566,.83777);
+  const mat3 M2=mat3(1.60475,-.10208,-.00327, -.53108,1.10813,-.07276, -.07367,-.00605,1.07602);
+  v=M1*max(v,vec3(0.));
+  vec3 a=v*(v+.0245786)-.000090537, b=v*(.983729*v+.4329510)+.238081;
+  return clamp(M2*(a/b),0.,1.);
+}
 void main(){ vec2 u=q; float t=uTime;
   if(uVhs>.01){ vec2 c=u-.5; float r2=dot(c*vec2(uRes.x/uRes.y,1.),c*vec2(uRes.x/uRes.y,1.)); u=.5+c*(1.-.15*uVhs+.13*uVhs*r2); float ln=floor(u.y*240.); u.x+=(h21(vec2(ln,floor(t*30.)))-.5)*.0012*uVhs; float tr=smoothstep(.03,.0,abs(fract(u.y*.4+t*.09)-.5)); u.x+=tr*(h21(vec2(ln,floor(t*24.)))-.35)*.0035*uVhs; }
   vec3 c;
-  if(uDof>.01){ float z=lin(u),coc=clamp((z-uFocus)/z*uDof,-1.,1.); float mr=.012; vec3 s=vec3(0); float w=0.; float ph=h21(gl_FragCoord.xy)*6.28; for(int i=0;i<36;i++){ float r=sqrt((float(i)+.5)/36.),a=float(i)*2.39996+ph; vec2 v=u+vec2(cos(a)*uRes.y/uRes.x,sin(a))*r*mr; float zz=texture(uZ,v).r; float cc=clamp((zz-uFocus)/zz*uDof,-1.,1.); if(zz>z+.3) cc=min(abs(cc),abs(coc)); float k=smoothstep(r-.15,r+.15,abs(cc))+.004; s+=min(scene(v),vec3(12.))*k; w+=k; } c=s/w; c=mix(scene(u),c,smoothstep(.02,.10,max(abs(coc),.0)+.02)); }
-  else c=scene(u);
+  if(uDof>.01){ float z=lin(u),coc=clamp((z-uFocus)/z*uDof,-1.,1.); float mr=.012; vec3 s=vec3(0); float w=0.; float ph=ign(gl_FragCoord.xy)*6.283; for(int i=0;i<36;i++){ float r=sqrt((float(i)+.5)/36.),a=float(i)*2.39996+ph; vec2 v=u+vec2(cos(a)*uRes.y/uRes.x,sin(a))*r*mr; float zz=texture(uZ,v).r; float cc=clamp((zz-uFocus)/zz*uDof,-1.,1.); if(zz>z+.3) cc=min(abs(cc),abs(coc)); float k=smoothstep(r-.15,r+.15,abs(cc))+.004; s+=min(scene(v),vec3(12.))*k; w+=k; } c=s/w; c=mix(scene(u),c,smoothstep(.02,.10,max(abs(coc),.0)+.02)); }
+  else if(uMBlur>.01&&uVhs<.01){
+    float hz=rawZ(u), lz=linFromRaw(hz);
+    vec4 pr=uCurToPrev*vec4(u*2.-1.,hz*2.-1.,1.);
+    vec2 vel=pr.w>1e-4?(u-(pr.xy/pr.w*.5+.5))*uMBlur:vec2(0.);
+    float fgMask=smoothstep(3.2,9.5,lz)*smoothstep(.10,.34,length(u-vec2(.5,.48)));
+    vel*=fgMask;
+    float vl=length(vel);
+    if(vl>.0004){
+      vel*=min(vl,.015)/vl;
+      float jt=ign(gl_FragCoord.xy)-.5;
+      vec3 acc=scene(u); float wt=1.;
+      for(int i=1;i<7;i++){
+        float f=(float(i)+jt)/6.-.5;
+        vec2 su=clamp(u+vel*f,vec2(.002),vec2(.998));
+        float sz=texture(uZ,su).r;
+        float ok=smoothstep(lz-.8,lz-.1,sz);
+        acc+=scene(su)*ok; wt+=ok;
+      }
+      c=acc/wt;
+    } else c=scene(u);
+  } else c=scene(u);
   if(uVhs>.01){ vec2 e=vec2(.0015*uVhs,0.); c.r=mix(c.r,scene(u+e).r,.8); c.b=mix(c.b,scene(u-e).b,.8); }
-  c+=texture(uBloom,u).rgb*.065*(1.+.7*uVhs)*mix(1.,1.5,uNight);
-  c+=min(uSunCol*vec3(.35,.34,.31),vec3(1.))*texture(uAO,u).g*.24*uSunS.z;
-  c=aces(c*uExp*texelFetch(uMeter,ivec2(0),0).r*(1.+.16*uVhs)); c=pow(c,vec3(1./2.2));
-  float l=dot(c,vec3(.299,.587,.114)); c=mix(vec3(l),c,uSat*mix(1.,.45+.55*smoothstep(.02,.32,l),uNight)); c=mix(c,c*c*(3.-2.*c),.24*(1.-.45*uNight)); c*=mix(mix(vec3(1.005,1.,.995),vec3(.97,1.,1.05),uNight),vec3(1.035,1.0,.945),smoothstep(.12,.80,l)); c+=vec3(.012,.008,.004)*(1.-l)*(1.-uNight);
-  vec2 vq=q-.5; c*=1.-dot(vq,vq)*(.50+.22*uVhs); 
+  c+=texture(uBloom,u).rgb*uBloomStr*mix(.11,.17,uNight)*(1.+.65*uVhs);
+  c+=min(uSunCol*vec3(.38,.36,.32),vec3(1.))*texture(uAO,u).g*.26*uSunS.z;
+  float ev=uExp*texelFetch(uMeter,ivec2(0),0).r*(1.+.16*uVhs);
+  c=uTone<.5?agx(c*ev*1.36):acesFitted(c*ev*1.42);
+  c=linToSrgb(c);
+  float l=dot(c,vec3(.2126,.7152,.0722));
+  c=mix(vec3(l),c,uSat*mix(1.,.60+.40*smoothstep(.02,.32,l),uNight));
+  c*=mix(mix(vec3(1.005,1.,.995),vec3(.95,.99,1.06),uNight),vec3(1.035,1.0,.945),smoothstep(.15,.82,l));
+  vec2 vq=q-.5; c*=1.-dot(vq,vq)*(.18+.32*uVhs);
   if(uVhs>.01){ float ln=.5+.5*sin(q.y*uRes.y*PI*.5); c*=1.-.05*uVhs*ln; c=mix(c,c*vec3(1.03,1.,.95)+vec3(.012,.010,.022),uVhs); c+=(h21(gl_FragCoord.xy+floor(t*30.)*7.)-.5)*.045*uVhs; }
-  c+=(h21(gl_FragCoord.xy+fract(t)*91.)-.5)*.012; o=vec4(c*uFade,1.); }
+  float d1=ign(gl_FragCoord.xy+fract(t)*37.), d2=ign(gl_FragCoord.xy+fract(t)*73.+13.1);
+  c+=(d1-d2)/255.;
+  c=clamp(c*uFade,0.,1.);
+  o=vec4(c,dot(c,vec3(.299,.587,.114))); }
+)GLSL";
+
+// Fast subpixel luma-based FXAA 3.11 edge polish for WebGL2 (reads RGB + luma in A from ldrT).
+static const char *FS_FXAA = R"GLSL(
+in vec2 q; out vec4 o; uniform sampler2D uTex;
+void main(){
+  vec2 e=1./vec2(textureSize(uTex,0));
+  vec4 cM=texture(uTex,q);
+  float lM=cM.a, lN=texture(uTex,q+vec2(0.,e.y)).a, lS=texture(uTex,q-vec2(0.,e.y)).a, lE=texture(uTex,q+vec2(e.x,0.)).a, lW=texture(uTex,q-vec2(e.x,0.)).a;
+  float lMin=min(lM,min(min(lN,lS),min(lE,lW))), lMax=max(lM,max(max(lN,lS),max(lE,lW))), lRng=lMax-lMin;
+  if(lRng<max(.0416,lMax*.125)){ o=vec4(cM.rgb,1.); return; }
+  float lNW=texture(uTex,q+vec2(-e.x,e.y)).a, lNE=texture(uTex,q+vec2(e.x,e.y)).a, lSW=texture(uTex,q+vec2(-e.x,-e.y)).a, lSE=texture(uTex,q+vec2(e.x,-e.y)).a;
+  vec2 dir=vec2(-((lNW+lNE)-(lSW+lSE)), ((lNW+lSW)-(lNE+lSE)));
+  float dr=max((lNW+lNE+lSW+lSE)*.03125,.0078125);
+  float rcp=1./(min(abs(dir.x),abs(dir.y))+dr);
+  dir=clamp(dir*rcp,vec2(-6.),vec2(6.))*e;
+  vec3 rA=.5*(texture(uTex,q+dir*(1./3.-.5)).rgb+texture(uTex,q+dir*(2./3.-.5)).rgb);
+  vec3 rB=rA*.5+.25*(texture(uTex,q+dir*-.5).rgb+texture(uTex,q+dir*.5).rgb);
+  float lB=dot(rB,vec3(.299,.587,.114));
+  o=vec4((lB<lMin||lB>lMax)?rA:rB,1.);
+}
 )GLSL";
 
 static const char *VS_UI = R"GLSL(
@@ -1387,10 +1876,16 @@ struct Prog {
   void m(const char *n, const mat4 &a) { glUniformMatrix4fv(u(n), 1, GL_FALSE, a.m); }
 };
 // Every sampler keeps one texture unit for good, so a pass only binds what changes.
-enum Unit { TU_NOISE, TU_ATLAS, TU_REFL, TU_SHADOW, TU_WEAR, TU_LDAT, TU_LIDX, TU_WAVE, TU_WORDS, TU_DEF, TU_A, TU_B, TU_C, TU_D, TU_E, TU_LEAF, TU_METER };
+enum Unit { TU_NOISE, TU_ATLAS, TU_REFL, TU_SHADOW, TU_WEAR, TU_LDAT, TU_LIDX, TU_WAVE, TU_WORDS, TU_DEF, TU_A, TU_B, TU_C, TU_D, TU_E, TU_LEAF, TU_METER, TU_ENV, TU_BRDF, TU_MICRO, TU_ENVRAW };
 static GLuint compileStage(GLenum t, const char *name, const char *src, bool common, const std::string &defs) {
   GLuint s = glCreateShader(t);
-  const char *p[4] = {"#version 410 core\n", defs.c_str(), common ? GLSL_COMMON : "", src};
+#ifdef __EMSCRIPTEN__
+  const char *hdr =
+      "#version 300 es\n#define WEBGL2\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp sampler2DArray;\nprecision highp sampler2DArrayShadow;\nprecision highp samplerCube;\nprecision highp usampler2D;\n";
+#else
+  const char *hdr = "#version 410 core\n";
+#endif
+  const char *p[4] = {hdr, defs.c_str(), common ? GLSL_COMMON : "", src};
   glShaderSource(s, 4, p, nullptr);
   glCompileShader(s);
   GLint ok;
@@ -1399,6 +1894,10 @@ static GLuint compileStage(GLenum t, const char *name, const char *src, bool com
     char log[4096];
     glGetShaderInfoLog(s, sizeof log, nullptr, log);
     fprintf(stderr, "shader %s failed:\n%s\n", name, log);
+#ifdef __EMSCRIPTEN__
+    emscripten_cancel_main_loop();
+    js_on_load_progress(-1.f, (std::string("Shader ") + name + " failed: " + log).c_str());
+#endif
     exit(1);
   }
   return s;
@@ -1416,6 +1915,10 @@ static Prog makeProg(const char *name, const char *vs, const char *fs, const std
     char log[4096];
     glGetProgramInfoLog(p.id, sizeof log, nullptr, log);
     fprintf(stderr, "link %s failed:\n%s\n", name, log);
+#ifdef __EMSCRIPTEN__
+    emscripten_cancel_main_loop();
+    js_on_load_progress(-1.f, (std::string("Link ") + name + " failed: " + log).c_str());
+#endif
     exit(1);
   }
   glDeleteShader(a);
@@ -1425,8 +1928,9 @@ static Prog makeProg(const char *name, const char *vs, const char *fs, const std
   p.use();
   static const std::pair<const char *, int> un[] = {{"uNoise", TU_NOISE}, {"uAtlas", TU_ATLAS}, {"uRefl", TU_REFL}, {"uShadow", TU_SHADOW}, {"uWear", TU_WEAR},
                                                     {"uLDat", TU_LDAT},   {"uLIdx", TU_LIDX},   {"uWave", TU_WAVE}, {"uWords", TU_WORDS},   {"uDef", TU_DEF},
-                                                    {"uLeaf", TU_LEAF},   {"uMeter", TU_METER}, {"uTex", TU_A},     {"uZ", TU_B},           {"uDepth", TU_C},
-                                                    {"uBloom", TU_D},     {"uSsr", TU_D},       {"uAO", TU_E},      {"uRoof", TU_E},        {"uFont", TU_A}};
+                                                    {"uLeaf", TU_LEAF},   {"uMeter", TU_METER}, {"uEnv", TU_ENV},   {"uBrdf", TU_BRDF},     {"uMicro", TU_MICRO},
+                                                    {"uEnvRaw", TU_ENVRAW}, {"uTex", TU_A},     {"uZ", TU_B},       {"uDepth", TU_C},       {"uBloom", TU_D},
+                                                    {"uSsr", TU_D},       {"uAO", TU_E},        {"uRoof", TU_E},    {"uFont", TU_A}};
   for (auto &q : un) {
     GLint l = glGetUniformLocation(p.id, q.first);
     if (l >= 0) glUniform1i(l, q.second);
@@ -1936,7 +2440,11 @@ static GLuint makeTex(int w, int h, GLenum ifmt, GLenum fmt, GLenum type, const 
 static void mips() {
   glGenerateMipmap(GL_TEXTURE_2D);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+#ifdef __EMSCRIPTEN__
+  if (gWasmAniso) glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, std::min(8.f, gWasmMaxAniso));
+#else
   glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, 8);
+#endif
 }
 
 struct View {
@@ -2159,12 +2667,42 @@ struct FrameU {
   vec4 pal[18], pud[16], rip[8];
   vec4 sunT, sunC, sky, moon, envA, envB, grid, fog, rainP;
   mat4 rainM;
+  vec4 gfxA, gfxB;
 };  // the shaders' Frame block, std140
+
+struct GfxConfig {
+  int quality = 2;     // 0 LOW, 1 MEDIUM, 2 HIGH, 3 ULTRA
+  int toneMap = 0;     // 0 AgX, 1 ACES
+  int motionBlur = 1;  // 0 OFF, 1 SUBTLE, 2 CINEMATIC
+  bool ibl = true, gtao = true, contactSh = true, bloom = true, ssr = true, volumetrics = true, sunShafts = true, mirror = true;
+  int shadowTaps() const { return quality == 0 ? 4 : quality == 1 ? 8 : 16; }
+  int aoSlices() const { return !gtao ? 0 : quality == 0 ? 1 : quality == 1 ? 2 : quality == 2 ? 3 : 4; }
+  int ssrSteps() const { return quality <= 1 ? 18 : quality == 2 ? 28 : 34; }
+  int shaftTaps() const { return !sunShafts ? 0 : quality <= 1 ? 12 : 20; }
+  float maxWidth() const { return quality == 0 ? 1152.f : quality == 1 ? 1440.f : quality == 2 ? 1760.f : 2240.f; }
+  float blurAmt() const { return motionBlur == 0 ? 0.f : motionBlur == 1 ? 0.42f : 0.85f; }
+  void setPreset(int q) {
+    quality = std::max(0, std::min(3, q));
+    ibl = true;
+    gtao = quality >= 1;
+    contactSh = quality >= 2;
+    bloom = true;
+    ssr = quality >= 1;
+    volumetrics = quality >= 1;
+    sunShafts = quality >= 1;
+    mirror = quality >= 1;
+  }
+};
 
 struct Renderer {
   static const int SM = 2048, CASC = 4, GRID = 96, LMAX = 480, DMAX = 80;
   static constexpr float CELL = 7;  // shadow map size and cascades, light grid cells and their size in metres, lights and bent vehicles per frame
-  Prog scene[FM_N], low[FM_N], depth, depthCut, sky, part, rainP, linz, ssr, ssrMix, air, copy, meter, ao, blur, down, up, post, ui;
+  GfxConfig gfx;
+  Prog scene[FM_N], low[FM_N], depth, depthCut, sky, brdfP, envGen, envPref, part, rainP, linz, ssr, ssrMix, air, copy, meter, ao, blur, down, up, post, ui;
+#ifdef __EMSCRIPTEN__
+  Prog fxaaP;
+  Target ldrT;
+#endif
   GpuMesh dyn;
   std::vector<const GpuMesh *> statics, glassy;
   struct Fade {
@@ -2175,14 +2713,17 @@ struct Renderer {
   std::vector<Fade> fades;  // fades: pairs of meshes changing places in the main view. The first covers k of each pixel's samples, the other the rest
   std::vector<Light> lights;
   int statVer = 0;
-  GLuint noise = 0, wear = 0, wave = 0, atlas = 0, font = 0, words = 0, emptyVao = 0, ubo = 0, ivb = 0, defTex = 0, leaf = 0, lDat = 0, lIdx = 0, smTex = 0,
-         smFb[CASC] = {}, keepTex = 0, keepFb[2] = {}, roofTex = 0, roofFb = 0;
+  GLuint noise = 0, wear = 0, wave = 0, microTex = 0, brdfTex = 0, envRaw = 0, envCube = 0, envFb = 0, atlas = 0, font = 0, words = 0, emptyVao = 0, ubo = 0,
+         ivb = 0, defTex = 0, leaf = 0, lDat = 0, lIdx = 0, smTex = 0, smFb[CASC] = {}, keepTex = 0, keepFb[2] = {}, roofTex = 0, roofFb = 0;
   int W = 0, H = 0;
   GLuint msFb = 0, msCol = 0, msDep = 0;
-  static const int BL = 5;
+  static const int BL = 6;
   Target hdr, refl, zT, ssrT, aoT, aoB, airT, eyeT, bloom[BL];
   vec3 lastEye{1e9f, 0, 0};
   float lastHour = -9, lastT = 0;
+  float envBakeHour = -99, envBakeRain = -1, envBakeFog = -1;
+  bool envBakeValid = false, hasPrevVP = false;
+  mat4 prevVP;
   GLuint partVao = 0, partVb = 0, uiVao = 0, uiVb = 0;
   vec3 sun{0, 1, 0}, sunCol, shSun{0, 0, 0};
   float exposure = .94f, scale = 1;
@@ -2235,6 +2776,9 @@ struct Renderer {
     depth = makeProg("depth", VS_SCENE, "void main(){}", "", false, false);
     depthCut = makeProg("depth cut-out", VS_SCENE, FS_DEPTH, std::string("#define CUTDEPTH\n") + LEAF_GLSL, false, false);
     sky = makeProg("sky", VS_FULL, FS_SKY);
+    brdfP = makeProg("brdf lut", VS_FULL, FS_BRDF, "", false, false);
+    envGen = makeProg("env gen", VS_FULL, FS_ENV_GEN);
+    envPref = makeProg("env pref", VS_FULL, FS_ENV_PREF, "", false, false);
     part = makeProg("particles", VS_PART, FS_PART, "", true);
     rainP = makeProg("rain", VS_RAIN, FS_RAIN, "", true);
     linz = makeProg("depth resolve", VS_FULL, FS_LINZ);
@@ -2248,11 +2792,20 @@ struct Renderer {
     down = makeProg("down", VS_FULL, FS_DOWN);
     up = makeProg("up", VS_FULL, FS_UP);
     post = makeProg("post", VS_FULL, FS_POST);
+#ifdef __EMSCRIPTEN__
+    fxaaP = makeProg("fxaa", VS_FULL, FS_FXAA, "", false, false);
+#endif
     ui = makeProg("ui", VS_UI, FS_UI, "", false, false);
     glGenVertexArrays(1, &emptyVao);
+#ifndef __EMSCRIPTEN__
+    glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+#endif
     makeWear();
     makeWaves();
     makeLeaves();
+    makeMicro();
+    makeBrdf();
+    initEnv();
     glGenBuffers(1, &ubo);
     glGenBuffers(1, &ivb);
     auto depthArray = [&](GLuint &t, GLuint *fb, int n, bool cmp) {
@@ -2279,7 +2832,7 @@ struct Renderer {
     };
     depthArray(smTex, smFb, CASC, true);
     depthArray(keepTex, keepFb, 2, false);
-    roofTex = makeTex(512, 512, GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr, false);
+    roofTex = makeTex(512, 512, GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr, false);
     glGenFramebuffers(1, &roofFb);
     glBindFramebuffer(GL_FRAMEBUFFER, roofFb);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, roofTex, 0);
@@ -2357,8 +2910,148 @@ struct Renderer {
       b.swap(t);
     }
     for (int i = 0; i < N * N; i++) px[i * 4 + 2] = b16(w[i] - b[i] + .5f);
+#ifdef __EMSCRIPTEN__
+    if (gWasmFloatRT || gWasmHalfFloatRT) {
+      std::vector<float> fp(px.size());
+      for (size_t i = 0; i < px.size(); i++) fp[i] = px[i] * (1.f / 65535.f);
+      noise = makeTex(N, N, GL_RGBA16F, GL_RGBA, GL_FLOAT, fp.data(), true, GL_REPEAT);
+    } else {
+      std::vector<uint8_t> bp(px.size());
+      for (size_t i = 0; i < px.size(); i++) bp[i] = (uint8_t)(px[i] >> 8);
+      noise = makeTex(N, N, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, bp.data(), true, GL_REPEAT);
+    }
+#else
     noise = makeTex(N, N, GL_RGBA16, GL_RGBA, GL_UNSIGNED_SHORT, px.data(), true, GL_REPEAT);
+#endif
     mips();
+  }
+  // Cached tileable procedural micro-surface detail (RG: tangent normal, B: micro-roughness, A: cavity AO).
+  void makeMicro() {
+    const int N = 512;
+    std::vector<float> h(N * N, 0.f), rg(N * N, 0.f);
+    Rng r(1337);
+    auto addOct = [&](std::vector<float> &dst, int f, float amp) {
+      std::vector<float> l(f * f);
+      for (auto &v : l) v = r.f();
+      for (int y = 0; y < N; y++)
+        for (int x = 0; x < N; x++) {
+          float u = (float)x * f / N, v = (float)y * f / N;
+          int a = (int)u, b = (int)v;
+          u -= a;
+          v -= b;
+          u = u * u * (3 - 2 * u);
+          v = v * v * (3 - 2 * v);
+          float t = lerp(lerp(l[b * f + a], l[b * f + (a + 1) % f], u), lerp(l[(b + 1) % f * f + a], l[(b + 1) % f * f + (a + 1) % f], u), v);
+          dst[y * N + x] += t * amp;
+        }
+    };
+    float a = .45f;
+    for (int f = 16; f <= 256; f *= 2) {
+      addOct(h, f, a);
+      a *= .54f;
+    }
+    a = .55f;
+    for (int f = 8; f <= 128; f *= 2) {
+      addOct(rg, f, a);
+      a *= .5f;
+    }
+    // Add crisp mineral/aggregate pebble grain
+    for (int i = 0; i < N * N; i++) h[i] = sat(h[i] * .90f + (r.f() - .5f) * .12f);
+    std::vector<uint8_t> px((size_t)N * N * 4);
+    for (int y = 0; y < N; y++)
+      for (int x = 0; x < N; x++) {
+        int xm = (x - 1) & (N - 1), xp = (x + 1) & (N - 1), ym = (y - 1) & (N - 1), yp = (y + 1) & (N - 1);
+        float dx = (h[y * N + xp] - h[y * N + xm]) * 2.4f;
+        float dy = (h[yp * N + x] - h[ym * N + x]) * 2.4f;
+        float inv = 1.f / sqrtf(dx * dx + dy * dy + 1.f);
+        size_t o = ((size_t)y * N + x) * 4;
+        px[o + 0] = MB::b8((-dx * inv) * .5f + .5f);
+        px[o + 1] = MB::b8((-dy * inv) * .5f + .5f);
+        px[o + 2] = MB::b8(sat((rg[y * N + x] - .5f) * 1.4f + .5f));
+        px[o + 3] = MB::b8(sat(.66f + .44f * h[y * N + x]));
+      }
+    microTex = makeTex(N, N, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, px.data(), true, GL_REPEAT);
+    mips();
+  }
+  void makeBrdf() {
+    const int N = 256;
+    Target t = makeTarget(N, N, GL_RG16F, false);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    full(t);
+    brdfP.use();
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    brdfTex = t.tex;
+    glDeleteFramebuffers(1, &t.fb);
+  }
+  void initEnv() {
+    const int N = 128;
+    auto mkCube = [&](GLuint &texId, bool mipsOn) {
+      glGenTextures(1, &texId);
+      glBindTexture(GL_TEXTURE_CUBE_MAP, texId);
+#ifdef __EMSCRIPTEN__
+      GLenum ifmt = GL_RGBA16F, pf = GL_RGBA, pt = GL_HALF_FLOAT;
+      wasmTargetSpec(ifmt, pf, pt);
+      for (int f = 0; f < 6; f++) glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, ifmt, N, N, 0, pf, pt, nullptr);
+      bool doMip = mipsOn && (gWasmFloatRT || gWasmHalfFloatRT || ifmt == GL_RGBA8);
+#else
+      for (int f = 0; f < 6; f++) glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, GL_RGBA16F, N, N, 0, GL_RGBA, GL_FLOAT, nullptr);
+      bool doMip = mipsOn;
+#endif
+      glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, doMip ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+      if (doMip) {
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAX_LEVEL, 5);
+        glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
+      }
+    };
+    mkCube(envRaw, true);
+    mkCube(envCube, true);
+    glGenFramebuffers(1, &envFb);
+    envBakeValid = false;
+  }
+  void updateEnv() {
+    if (!gfx.ibl) return;
+    const float hr = fmodf(gEnv.hour + 48, 24.f), rn = sat(gEnv.rain), fg = sat(gEnv.fog);
+    float dh = fabsf(hr - envBakeHour);
+    if (dh > 12.f) dh = 24.f - dh;
+    if (envBakeValid && dh < .04f && fabsf(rn - envBakeRain) < .02f && fabsf(fg - envBakeFog) < .02f) return;
+    envBakeHour = hr;
+    envBakeRain = rn;
+    envBakeFog = fg;
+    envBakeValid = true;
+    tex(TU_ENVRAW, GL_TEXTURE_CUBE_MAP, 0);
+    tex(TU_ENV, GL_TEXTURE_CUBE_MAP, 0);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    glBindFramebuffer(GL_FRAMEBUFFER, envFb);
+    glBindVertexArray(emptyVao);
+    glViewport(0, 0, 128, 128);
+    envGen.use();
+    for (int f = 0; f < 6; f++) {
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, envRaw, 0);
+      envGen.i("uFace", f);
+      glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+    tex(TU_ENVRAW, GL_TEXTURE_CUBE_MAP, envRaw);
+    glGenerateMipmap(GL_TEXTURE_CUBE_MAP);
+    envPref.use();
+    static const float RMIP[6] = {0.f, .22f, .44f, .66f, .86f, 1.f};
+    for (int m = 0; m < 6; m++) {
+      int sz = 128 >> m;
+      glViewport(0, 0, sz, sz);
+      envPref.f("uRough", RMIP[m]);
+      for (int f = 0; f < 6; f++) {
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, envCube, m);
+        envPref.i("uFace", f);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+      }
+    }
   }
   void makeWear() {  // tiling road wear, 12 m across.  R: cracks  G: tar sealant  B: alligator cracking  A: drips
     const int N = 2048;
@@ -2470,7 +3163,11 @@ struct Renderer {
       g[i + 3] = sat(g[i + 3] * 1.4f + .5f);
     }
     wave = makeTex(N, N, GL_RGBA16F, GL_RGBA, GL_FLOAT, g.data(), true, GL_REPEAT);
+#ifdef __EMSCRIPTEN__
+    if (gWasmFloatRT || gWasmHalfFloatRT) mips();
+#else
     mips();
+#endif
   }
   void makeLeaves() {  // R: light and shade on each leaf  G: its hue  B: how near the front it lies  A: cover. See LEAF_GLSL for the layers
     const int N = 512, K = 5;
@@ -2481,7 +3178,11 @@ struct Renderer {
     for (int l = 0, n = N; n; l++, n /= 2) glTexImage3D(GL_TEXTURE_2D_ARRAY, l, GL_RGBA8, n, n, K, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+#ifdef __EMSCRIPTEN__
+    if (gWasmAniso) glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY_EXT, std::min(4.f, gWasmMaxAniso));
+#else
     glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY_EXT, 4);
+#endif
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     for (int k = 0; k < K; k++) {
       Rng r(77 + k);
@@ -2637,7 +3338,13 @@ struct Renderer {
     t.h = h;
     glGenFramebuffers(1, &t.fb);
     glBindFramebuffer(GL_FRAMEBUFFER, t.fb);
+#ifdef __EMSCRIPTEN__
+    GLenum ifmt = fmt, pf = GL_RGBA, pt = GL_UNSIGNED_BYTE;
+    wasmTargetSpec(ifmt, pf, pt);
+    t.tex = makeTex(w, h, ifmt, pf, pt, nullptr, ifmt != GL_R32F);
+#else
     t.tex = makeTex(w, h, fmt, GL_RGBA, GL_FLOAT, nullptr);
+#endif
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, 0);
     if (dep) {
       t.depth = makeTex(w, h, GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr, false);
@@ -2657,6 +3364,7 @@ struct Renderer {
     if (w == W && h == H) return;
     W = w;
     H = h;
+#ifndef __EMSCRIPTEN__
     if (msFb) {
       glDeleteFramebuffers(1, &msFb);
       glDeleteRenderbuffers(1, &msCol);
@@ -2673,13 +3381,28 @@ struct Renderer {
     glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_DEPTH_COMPONENT32F, w, h, GL_TRUE);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D_MULTISAMPLE, msDep,
                            0);  // a texture, so the post passes can read depth without a resolve
+#endif
     for (Target *t : {&hdr, &refl, &zT, &ssrT, &aoT, &aoB, &airT}) freeTarget(*t);
+#ifdef __EMSCRIPTEN__
+    freeTarget(ldrT);
+#endif
     for (auto &b : bloom) freeTarget(b);
     int hw = std::max(1, w / 2), hh = std::max(1, h / 2);
+#ifdef __EMSCRIPTEN__
+    hdr = makeTarget(w, h, GL_RGBA16F, true);
+    glBindTexture(GL_TEXTURE_2D, hdr.tex);
+    if (gWasmFloatRT || gWasmHalfFloatRT) {
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 5);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+      glGenerateMipmap(GL_TEXTURE_2D);
+    }
+    ldrT = makeTarget(w, h, GL_RGBA8, false);
+#else
     hdr = makeTarget(w, h, GL_RGBA16F, false);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 5);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     glGenerateMipmap(GL_TEXTURE_2D);
+#endif
     airT = makeTarget(std::max(1, w / 2), std::max(1, h / 2), GL_R11F_G11F_B10F, false);
     if (!eyeT.fb) eyeT = makeTarget(1, 1, GL_RGBA16F, false), lastHour = -9;
     refl = makeTarget(hw, hh, GL_RGBA16F, true);
@@ -2687,14 +3410,15 @@ struct Renderer {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     ssrT = makeTarget(hw, hh, GL_RGBA16F, false);
-    aoT = makeTarget(hw, hh, GL_RG16F, false);
-    aoB = makeTarget(hw, hh, GL_RG8, false);
-    int bw = w / 2, bh = h / 2;
+    aoT = makeTarget(hw, hh, GL_RGBA16F, false);
+    aoB = makeTarget(hw, hh, GL_RGBA8, false);
+    int bw = w, bh = h;
     for (auto &b : bloom) {
       bw = std::max(1, bw / 2);
       bh = std::max(1, bh / 2);
       b = makeTarget(bw, bh, GL_R11F_G11F_B10F, false);
     }
+    hasPrevVP = false;
   }
   static void tex(int u, GLenum t, GLuint id) {
     glActiveTexture(GL_TEXTURE0 + u);
@@ -2729,11 +3453,11 @@ struct Renderer {
     ex = lerp(SKY[k - 1].exp, SKY[k].exp, t);
     auto lum = [](vec3 v) { return v.x * .25f + v.y * .66f + v.z * .09f; };
     float L = lum(c[PA_HOR2]) * .8f + lum(c[PA_ZEN]) * .3f;
-    vec3 g = lerp(vec3{.93f, 1, 1.09f} * L, vec3{.082f, .067f, .060f}, nt);
+    vec3 g = lerp(vec3{.93f, 1, 1.09f} * L, vec3{.026f, .030f, .044f}, nt);
     for (int i : {PA_HOR, PA_HOR2}) c[i] = lerp(c[i], g, grey * .92f);
-    for (int i : {PA_MID, PA_MID2}) c[i] = lerp(c[i], g * .82f, grey * .92f);
-    c[PA_ZEN] = lerp(c[PA_ZEN], g * .62f, grey * .92f);
-    for (int i : {PA_HAZE, PA_HAZE2}) c[i] = lerp(c[i], g * .86f, std::max(grey * .92f, fog));
+    for (int i : {PA_MID, PA_MID2}) c[i] = lerp(c[i], g * .78f, grey * .92f);
+    c[PA_ZEN] = lerp(c[PA_ZEN], g * .50f, grey * .92f);
+    for (int i : {PA_HAZE, PA_HAZE2}) c[i] = lerp(c[i], lerp(g * .86f, vec3{.022f, .026f, .038f}, nt * .80f), std::max(grey * .92f, fog));
     for (int i : {PA_GLOW, PA_SIDE, PA_BACK, PA_RIM})
       c[i] *= 1 - .93f * grey;  // an overcast flattens everything towards grey; at night it throws the light of the city back
     c[PA_CLOUD] = lerp(c[PA_CLOUD], g * .86f, grey);
@@ -2766,6 +3490,8 @@ struct Renderer {
               .05f + .05f * smooth(45, 10, fabsf(e)) + .15f * rain + .3f * fog, sat(.35f * rain + fog)};
     for (int i = 0; i < 16; i++) fr.pud[i] = i < (int)pud.size() ? vec4{pud[i].x, pud[i].z, pud[i].r, pud[i].sq} : vec4{};
     for (int i = 0; i < 8; i++) fr.rip[i] = rip[i];
+    fr.gfxA = {(float)gfx.shadowTaps(), gfx.ibl ? 1.f : 0.f, gfx.quality >= 1 ? 1.f : 0.5f, gfx.quality == 0 ? 0.4f : 1.f};
+    fr.gfxB = {gfx.gtao ? 1.f : 0.f, gfx.contactSh ? 1.f : 0.f, gfx.bloom ? 1.f : 0.f, gfx.quality >= 1 ? 1.f : 0.4f};
   }
   // Lights go into a texture, and each 7 m cell of a grid around the camera lists the ones that reach it.
   void gridLights(vec3 eye) {
@@ -2980,9 +3706,9 @@ struct Renderer {
     for (auto &q : w) veil.wall(q.p);
     veil.finish();
   }
-  // Instances inside a view, grouped by mesh and detail. small and fine as in see(); whole things below these sizes go as well.
-  std::vector<Batch> pick(const Cull &cu, vec3 eye, float small, float fine = 0, float maxD = 1e9f, const Veil *veil = nullptr, int only = -1) {
-    std::vector<Batch> o;
+  // Instances inside a view, grouped by mesh and detail. Writes into `o` to avoid per-frame heap allocations.
+  void pickInto(std::vector<Batch> &o, const Cull &cu, vec3 eye, float small, float fine = 0, float maxD = 1e9f, const Veil *veil = nullptr, int only = -1) {
+    o.clear();
     static std::vector<InstV> by[LODS];
     for (size_t i = 0; i < insts.size();) {
       const GpuMesh *m = insts[i].m;
@@ -3010,8 +3736,9 @@ struct Renderer {
           by[l].clear();
         }
     }
-    return o;
   }
+  std::vector<Batch> bMain, bMirror, bSh[3], bThin[3];
+  std::vector<const GpuMesh *> oneMesh;
   void play(const std::vector<Batch> &b, int f) const {
     for (auto &q : b) q.m->instances(ivb, (size_t)q.at * sizeof(InstV), q.n, f, q.lod);
   }
@@ -3026,13 +3753,17 @@ struct Renderer {
     int ver = -1, age = 0;
   };
   Casc cs[CASC];
-  static mat4 sunView(vec3 ctr, vec3 sn, float r) {  // orthographic, snapped to whole texels so that edges hold still while the camera moves
+  static mat4 sunView(vec3 ctr, vec3 sn, float r) {  // orthographic, snapped monotonically to whole texels so edges hold still while moving
+#ifdef __EMSCRIPTEN__
+    const float D = r > 300 ? 2200.f : 900.f;
+#else
     const float D = r > 300 ? 2200.f : 420.f;
+#endif
     mat4 L = mLook(ctr + sn * D, ctr, {0, 1, 0});
     float tx = 2 * r / SM;
     vec3 o = xform(L, {0, 0, 0});
-    L.m[12] -= fmodf(o.x, tx);
-    L.m[13] -= fmodf(o.y, tx);
+    L.m[12] -= o.x - floorf(o.x / tx) * tx;
+    L.m[13] -= o.y - floorf(o.y / tx) * tx;
     return mOrtho(-r, r, -r, r, 1, D * 2 + 60) * L;
   }
   void cast(const mat4 &vp, bool still_, const std::vector<Batch> *moving, float fine) {
@@ -3068,8 +3799,12 @@ struct Renderer {
   float budget = 13.5f;
   bool dozing = false;  // dozing: only a few pictures a second are made and the chip runs at its slowest, which says nothing about what it can do
   int tqTurn = 0;       // only one picture in four is timed: asking costs a break in the GPU's work
+  double tqCpu0 = 0;
   void clockStart() {
     if (tqTurn = (tqTurn + 1) & 3; tqTurn) return;
+#ifdef __EMSCRIPTEN__
+    tqCpu0 = emscripten_get_now();
+#else
     if (!tq[0]) glGenQueries(4, tq);
     if (tqOn[tqAt]) {
       GLint ok = 0;
@@ -3085,12 +3820,21 @@ struct Renderer {
       }
     }
     glBeginQuery(GL_TIME_ELAPSED, tq[tqAt]);
+#endif
   }
   void clockStop() {
     if (tqTurn) return;
+#ifdef __EMSCRIPTEN__
+    float ms = (float)(emscripten_get_now() - tqCpu0);
+    if (ms > .05f && ms < 400) {
+      gpuMs = gpuMs == 0 ? ms : lerp(gpuMs, ms, .2f);
+      pace();
+    }
+#else
     glEndQuery(GL_TIME_ELAPSED);
     tqOn[tqAt] = true;
     tqAt = (tqAt + 1) & 3;
+#endif
   }
   bool lite =
       false;  // the last resort for slow graphics: coarser meshes sooner, no mirrored scene, no beams of light, no reflections of the screen on dry ground
@@ -3166,24 +3910,27 @@ struct Renderer {
     fr.rainP = {fr.envA.x * smooth(.2f, .45f, v.vhs) * .9f, 0, 0, 0};
     const float plane = mirrorPlane(v.eye, fwd);
     int rc[4];
-    const bool mirror = mirrorRect(VP, v.eye, rc) && !lite;
+    const bool lowQ = lite || gfx.quality == 0;
+    const bool mirror = mirrorRect(VP, v.eye, rc) && !lowQ && gfx.mirror;
     mat4 M;
     M.m[5] = -1;
     M.m[13] = 2 * plane;
     mat4 RVP = P * Vm * M;
     vec3 rcam{v.eye.x, 2 * plane - v.eye.y, v.eye.z};
-    const float px = 2 * tanf(v.fov * .5f) / H * (lite ? 2.8f : 1.6f), crude = lite ? 6.f : 3.f;
+    const float px = 2 * tanf(v.fov * .5f) / H * (lowQ ? 2.6f : gfx.quality == 3 ? 1.25f : 1.55f), crude = lowQ ? 5.5f : 3.f;
     auto TX = [crude](int c) { return R[c] / SM * crude; };
     const Cull view(VP, true);
     hang(view, VP, v.eye);
-    std::vector<Batch> inMain = pick(view, v.eye, px, 0, 1e9f, &veil, 0), inMirror, inSh[3], inThin[3];
+    pickInto(bMain, view, v.eye, px, 0, 1e9f, &veil, 0);
+    bMirror.clear();
+    for (int k = 0; k < 3; k++) { bThin[k].clear(); bSh[k].clear(); }
     bool any = false;
     for (auto &q : insts) any |= q.thin > 0;
     if (any)
-      for (int k = 0; k < 3; k++) inThin[k] = pick(view, v.eye, px, 0, 1e9f, nullptr, k + 1);
-    if (mirror) inMirror = pick(Cull(RVP, true), rcam, px * 3, 0, 130);
+      for (int k = 0; k < 3; k++) pickInto(bThin[k], view, v.eye, px, 0, 1e9f, nullptr, k + 1);
+    if (mirror) pickInto(bMirror, Cull(RVP, true), rcam, px * 3, 0, 130);
     if (lit)
-      for (int c = 0; c < 3; c++) inSh[c] = pick(Cull(fr.sh[c], false), v.eye, c ? .004f : 0.f, TX(c));
+      for (int c = 0; c < 3; c++) pickInto(bSh[c], Cull(fr.sh[c], false), v.eye, c ? .004f : 0.f, TX(c));
     glBindBuffer(GL_ARRAY_BUFFER, ivb);
     if (!iv.empty()) glBufferData(GL_ARRAY_BUFFER, iv.size() * sizeof(InstV), iv.data(), GL_STREAM_DRAW);
     tex(TU_DEF, GL_TEXTURE_2D, defTex);
@@ -3193,6 +3940,7 @@ struct Renderer {
     glBufferData(GL_UNIFORM_BUFFER, sizeof fr, &fr, GL_STREAM_DRAW);
     glBindBufferBase(GL_UNIFORM_BUFFER, 0, ubo);
     tex(TU_NOISE, GL_TEXTURE_2D, noise);
+    updateEnv();
     tex(TU_ATLAS, GL_TEXTURE_2D_ARRAY, atlas);
     tex(TU_WEAR, GL_TEXTURE_2D, wear);
     tex(TU_WAVE, GL_TEXTURE_2D, wave);
@@ -3201,6 +3949,9 @@ struct Renderer {
     tex(TU_LDAT, GL_TEXTURE_2D, lDat);
     tex(TU_LIDX, GL_TEXTURE_2D, lIdx);
     tex(TU_REFL, GL_TEXTURE_2D, noise);
+    tex(TU_ENV, GL_TEXTURE_CUBE_MAP, envCube);
+    tex(TU_BRDF, GL_TEXTURE_2D, brdfTex);
+    tex(TU_MICRO, GL_TEXTURE_2D, microTex);
 
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
@@ -3208,18 +3959,32 @@ struct Renderer {
     glDisable(GL_CULL_FACE);
     glDepthFunc(GL_LEQUAL);
     glEnable(GL_POLYGON_OFFSET_FILL);
+#ifdef __EMSCRIPTEN__
+    glPolygonOffset(2.2f, 3.0f);
+#else
     glPolygonOffset(1.6f, 2.f);
     glEnable(GL_DEPTH_CLAMP);
+#endif
     glViewport(0, 0, SM, SM);
     tex(TU_SHADOW, GL_TEXTURE_2D_ARRAY, 0);
     if (lit)
       for (int c = 0; c < CASC; c++) {
         const mat4 &M_ = fr.sh[c];
+#ifdef __EMSCRIPTEN__
+        // Mobile/WebGL2: render directly into smFb[c] without depth-array glBlitFramebuffer (which flickers on Adreno/Mali)
+        static int wasmShTick = 0;
+        if (c == 0) wasmShTick++;
+        bool drawC = (c == 0) || redo[c] || (c == 1 && (wasmShTick & 1) == 0) || (c == 2 && (wasmShTick & 3) == 0);
+        if (!drawC) continue;
+        glBindFramebuffer(GL_FRAMEBUFFER, smFb[c]);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        cast(M_, true, c < 3 ? &bSh[c] : nullptr, TX(c));
+#else
         if (c == 0 || c == 3) {
           if (!redo[c]) continue;
           glBindFramebuffer(GL_FRAMEBUFFER, smFb[c]);
           glClear(GL_DEPTH_BUFFER_BIT);
-          cast(M_, true, c ? nullptr : &inSh[0], TX(c));
+          cast(M_, true, c ? nullptr : &bSh[0], TX(c));
           continue;
         }
         if (redo[c]) {
@@ -3232,18 +3997,22 @@ struct Renderer {
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, smFb[c]);
         glBlitFramebuffer(0, 0, SM, SM, 0, 0, SM, SM, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
         glBindFramebuffer(GL_FRAMEBUFFER, smFb[c]);
-        cast(M_, false, &inSh[c], 0);
+        cast(M_, false, &bSh[c], 0);
+#endif
       }
     if (raining && (len(ra - roofAt) > .1f || roofVer != statVer)) {
       roofAt = ra;
       roofVer = statVer;
+      tex(TU_E, GL_TEXTURE_2D, 0);
       glBindFramebuffer(GL_FRAMEBUFFER, roofFb);
       glViewport(0, 0, 512, 512);
       glClear(GL_DEPTH_BUFFER_BIT);
       cast(fr.rainM, true, nullptr, .6f);
     }  // what shelters the ground from the rain
     glDisable(GL_POLYGON_OFFSET_FILL);
+#ifndef __EMSCRIPTEN__
     glDisable(GL_DEPTH_CLAMP);
+#endif
     tex(TU_SHADOW, GL_TEXTURE_2D_ARRAY, smTex);
     tex(TU_E, GL_TEXTURE_2D, roofTex);
 
@@ -3266,24 +4035,31 @@ struct Renderer {
       glDrawArrays(GL_TRIANGLES, 0, 3);
       glDepthMask(GL_TRUE);
     };
-    auto opaque = [&](Prog *pr, const mat4 &vp, vec3 cam, float w, float h, const std::vector<Batch> &b) {
+    auto opaque = [&](Prog *pr, const mat4 &vp, vec3 cam, float w, float h, const std::vector<Batch> &b, float cutout = 0.f) {
       for (int f : {(int)FM_BASE, (int)FM_WALL, (int)FM_RICH, (int)FM_GROUND, (int)FM_CUT}) {
         if (f == FM_CUT) {
           glEnable(GL_BLEND);
           glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ZERO, GL_ZERO);
+#ifndef __EMSCRIPTEN__
           if (pr == scene) glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+#endif
         }
         Prog &p = pr[f];
         common(p, cam, w, h);
         p.m("uVP", vp);
         p.f("uPlane", plane);
         p.f("uGust", gTime);
+#ifdef __EMSCRIPTEN__
+        p.f("uCutout", cutout);
+#endif
         solidSides(f, pr == low);
         play(f);
         play(b, f);
       }
       glDisable(GL_CULL_FACE);
+#ifndef __EMSCRIPTEN__
       glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+#endif
       glDisable(GL_BLEND);
     };
     static std::vector<const GpuMesh *> all;
@@ -3297,11 +4073,15 @@ struct Renderer {
       glScissor(rc[0], rc[1], rc[2], rc[3]);
       glClearColor(0, 0, 0, 0);
       glClear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT);
+#ifndef __EMSCRIPTEN__
       glEnable(GL_CLIP_DISTANCE0);
+#endif
       see(Cull(RVP, true), all, rcam, px * 3, 0, 260);
       float w = (float)refl.w, h = (float)refl.h;
-      opaque(low, RVP, rcam, w, h, inMirror);
+      opaque(low, RVP, rcam, w, h, bMirror);
+#ifndef __EMSCRIPTEN__
       glDisable(GL_CLIP_DISTANCE0);
+#endif
       drawSky(RVP, rcam, w, h);
       glEnable(GL_BLEND);
       glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -3314,38 +4094,63 @@ struct Renderer {
     }
     // main view
     const float fw = (float)W, fh = (float)H;
+#ifdef __EMSCRIPTEN__
+    tex(TU_A, GL_TEXTURE_2D, 0);
+    tex(TU_C, GL_TEXTURE_2D, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, hdr.fb);
+#else
     glBindFramebuffer(GL_FRAMEBUFFER, msFb);
+#endif
     glViewport(0, 0, W, H);
     glClearColor(0, 0, 0, 0);
     glClear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT);
+#ifndef __EMSCRIPTEN__
     glEnable(GL_MULTISAMPLE);
+#endif
     see(view, all, v.eye, px, 0, 1e9f, &veil);
-    opaque(scene, VP, v.eye, fw, fh, inMain);
+    opaque(scene, VP, v.eye, fw, fh, bMain);
     if (!fades.empty()) {
+      static const std::vector<Batch> noBatch;
+#ifdef __EMSCRIPTEN__
+      for (auto &q : fades) {
+        if ((q.rest && q.k >= .99f) || (!q.rest && q.k <= .01f)) continue;
+        oneMesh.assign(1, q.m);
+        see(view, oneMesh, v.eye, px, 0, 1e9f, &veil);
+        opaque(scene, VP, v.eye, fw, fh, noBatch, q.rest ? -q.k : q.k);
+      }
+#else
       static const GLbitfield some[] = {0, 1, 9, 11, 15};
       glEnable(GL_SAMPLE_MASK);
       for (auto &q : fades) {
         const GLbitfield b = some[(int)(q.k * 4 + .5f)];
         glSampleMaski(0, q.rest ? 15 & ~b : b);
-        see(view, {q.m}, v.eye, px, 0, 1e9f, &veil);
-        opaque(scene, VP, v.eye, fw, fh, {});
+        oneMesh.assign(1, q.m);
+        see(view, oneMesh, v.eye, px, 0, 1e9f, &veil);
+        opaque(scene, VP, v.eye, fw, fh, noBatch);
       }
       glDisable(GL_SAMPLE_MASK);
+#endif
     }
-    auto thinly = [&](const std::function<void(const std::vector<Batch> &)> &draw) {
-      static const GLbitfield some[] = {11, 9, 1};
+    auto thinly = [&](const std::function<void(const std::vector<Batch> &, float)> &draw) {
       if (!any) return;
+#ifdef __EMSCRIPTEN__
+      for (int k = 0; k < 3; k++)
+        if (!bThin[k].empty()) draw(bThin[k], .75f - k * .25f);
+#else
+      static const GLbitfield some[] = {11, 9, 1};
       glEnable(GL_SAMPLE_MASK);
       for (int k = 0; k < 3; k++)
-        if (!inThin[k].empty()) {
+        if (!bThin[k].empty()) {
           glSampleMaski(0, some[k]);
-          draw(inThin[k]);
+          draw(bThin[k], 0.f);
         }
       glDisable(GL_SAMPLE_MASK);
+#endif
     };
-    thinly([&](const std::vector<Batch> &b) {
-      see(view, {}, v.eye, px);
-      opaque(scene, VP, v.eye, fw, fh, b);
+    thinly([&](const std::vector<Batch> &b, float cut) {
+      oneMesh.clear();
+      see(view, oneMesh, v.eye, px);
+      opaque(scene, VP, v.eye, fw, fh, b, cut);
     });
     drawSky(VP, v.eye, fw, fh);
     glEnable(GL_BLEND);
@@ -3354,9 +4159,20 @@ struct Renderer {
     see(view, glassy, v.eye, px, 0, 1e9f, &veil);
     common(scene[FM_PANE], v.eye, fw, fh);
     scene[FM_PANE].m("uVP", VP);
+#ifdef __EMSCRIPTEN__
+    scene[FM_PANE].f("uCutout", 0.f);
+#endif
     play(FM_PANE);
-    play(inMain, FM_PANE);
-    thinly([&](const std::vector<Batch> &b) { play(b, FM_PANE); });
+    play(bMain, FM_PANE);
+    thinly([&](const std::vector<Batch> &b, float cut) {
+#ifdef __EMSCRIPTEN__
+      scene[FM_PANE].f("uCutout", cut);
+#endif
+      play(b, FM_PANE);
+    });
+#ifdef __EMSCRIPTEN__
+    scene[FM_PANE].f("uCutout", 0.f);
+#endif
     glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
     drawParts(VP, v.eye, fw, fh);
     if (gEnv.rain > .02f) {
@@ -3367,9 +4183,11 @@ struct Renderer {
     }
     glDisable(GL_BLEND);
     glDepthMask(GL_TRUE);
+#ifndef __EMSCRIPTEN__
     glBindFramebuffer(GL_READ_FRAMEBUFFER, msFb);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, hdr.fb);
     glBlitFramebuffer(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+#endif
     // post
     vec3 sp = v.eye + sun * 100.f;
     const float *m = VP.m;
@@ -3381,7 +4199,11 @@ struct Renderer {
     auto tri = [] { glDrawArrays(GL_TRIANGLES, 0, 3); };
     full(zT);
     linz.use();
+#ifdef __EMSCRIPTEN__
+    tex(TU_C, GL_TEXTURE_2D, hdr.depth);
+#else
     tex(TU_C, GL_TEXTURE_2D_MULTISAMPLE, msDep);
+#endif
     linz.m("uP", P);
     tri();
     tex(TU_B, GL_TEXTURE_2D, zT.tex);
@@ -3394,14 +4216,22 @@ struct Renderer {
       p.v3("uRight", rgt);
       p.v3("uUp", top);
     };
-    if (raining || ((river || fr.envA.x > .05f) && !lite)) {  // wet streets, open water and, after dark, polished asphalt mirror what is on the screen
+    if (gfx.ssr && (raining || ((river || fr.envA.x > .05f) && !lowQ))) {  // wet streets, open water and, after dark, polished asphalt mirror what is on the screen
       tex(TU_A, GL_TEXTURE_2D, hdr.tex);
+#ifdef __EMSCRIPTEN__
+      if (gWasmFloatRT || gWasmHalfFloatRT) glGenerateMipmap(GL_TEXTURE_2D);
+#else
       glGenerateMipmap(GL_TEXTURE_2D);
+#endif
       full(ssrT);
       common(ssr, v.eye, (float)ssrT.w, (float)ssrT.h);
       ssr.m("uVP", VP);
+      ssr.i("uSteps", gfx.ssrSteps());
       rays(ssr);
       tri();
+#ifdef __EMSCRIPTEN__
+      tex(TU_A, GL_TEXTURE_2D, 0);
+#endif
       glBindFramebuffer(GL_FRAMEBUFFER, hdr.fb);
       glViewport(0, 0, W, H);
       tex(TU_D, GL_TEXTURE_2D, ssrT.tex);
@@ -3410,8 +4240,9 @@ struct Renderer {
       glBlendFuncSeparate(GL_DST_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
       tri();
       glDisable(GL_BLEND);
+      tex(TU_A, GL_TEXTURE_2D, hdr.tex);
     }
-    if (!air_.empty() && !lite) {
+    if (gfx.volumetrics && !air_.empty() && !lowQ) {
       full(airT);
       common(air, v.eye, (float)airT.w, (float)airT.h);
       rays(air);
@@ -3429,12 +4260,13 @@ struct Renderer {
       glDisable(GL_BLEND);
       tex(TU_A, GL_TEXTURE_2D, hdr.tex);
     }
+    const bool cut = len(v.eye - lastEye) > 12 || fabsf(gEnv.hour - lastHour) > .2f;
     {
-      const bool cut = len(v.eye - lastEye) > 12 || fabsf(gEnv.hour - lastHour) > .2f;
       const float dt = clampf(gTime - lastT, 0, .1f);
       lastEye = v.eye;
       lastHour = gEnv.hour;
       lastT = gTime;
+      tex(TU_METER, GL_TEXTURE_2D, 0);
       full(eyeT);
       common(meter, v.eye, 1, 1);
       meter.f("uRate", cut ? 1.f : 1 - expf(-1.4f * dt));
@@ -3447,38 +4279,62 @@ struct Renderer {
       glDisable(GL_BLEND);
       tex(TU_METER, GL_TEXTURE_2D, eyeT.tex);
     }
-    full(aoT);
-    common(ao, v.eye, (float)aoT.w, (float)aoT.h);
-    ao.m("uP", P);
-    tri();
-    full(aoB);
-    common(blur, v.eye, (float)aoT.w, (float)aoT.h);
-    tex(TU_A, GL_TEXTURE_2D, aoT.tex);
-    blur.v3("uSunS", ss);
-    tri();
-    down.use();
-    for (int i = 0; i < BL; i++) {
-      full(bloom[i]);
-      tex(TU_A, GL_TEXTURE_2D, i ? bloom[i - 1].tex : hdr.tex);
-      down.f("uFirst", i ? 0 : 1);
+    if (gfx.gtao || gfx.contactSh || gfx.sunShafts) {
+      full(aoT);
+      common(ao, v.eye, (float)aoT.w, (float)aoT.h);
+      ao.m("uP", P);
+      ao.v3("uSunV", norm(xdir(Vm, sun)));
+      ao.v2("uAoQ", (float)gfx.aoSlices(), (gfx.contactSh && !lowQ) ? 1.f : 0.f);
       tri();
-    }
-    up.use();
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_ONE, GL_ONE);
-    for (int i = BL - 1; i > 0; i--) {
-      full(bloom[i - 1]);
-      tex(TU_A, GL_TEXTURE_2D, bloom[i].tex);
+      full(aoB);
+      common(blur, v.eye, (float)aoT.w, (float)aoT.h);
+      tex(TU_A, GL_TEXTURE_2D, aoT.tex);
+      blur.v3("uSunS", ss);
+      blur.f("uShafts", (float)gfx.shaftTaps());
       tri();
+    } else {
+      full(aoB);
+      glClearColor(1, 0, 1, 1);
+      glClear(GL_COLOR_BUFFER_BIT);
     }
-    glDisable(GL_BLEND);
+    if (gfx.bloom) {
+      down.use();
+      for (int i = 0; i < BL; i++) {
+        full(bloom[i]);
+        tex(TU_A, GL_TEXTURE_2D, i ? bloom[i - 1].tex : hdr.tex);
+        down.f("uFirst", i ? 0 : 1);
+        tri();
+      }
+      up.use();
+      glEnable(GL_BLEND);
+      glBlendFunc(GL_ONE, GL_ONE);
+      for (int i = BL - 1; i > 0; i--) {
+        full(bloom[i - 1]);
+        tex(TU_A, GL_TEXTURE_2D, bloom[i].tex);
+        tri();
+      }
+      glDisable(GL_BLEND);
+    } else {
+      full(bloom[0]);
+      glClearColor(0, 0, 0, 0);
+      glClear(GL_COLOR_BUFFER_BIT);
+    }
+    mat4 curToPrev = hasPrevVP && !cut ? prevVP * mInv(VP) : mat4();
+    prevVP = VP;
+    hasPrevVP = true;
+#ifdef __EMSCRIPTEN__
+    full(ldrT);
+    common(post, v.eye, (float)ldrT.w, (float)ldrT.h);
+#else
     glBindFramebuffer(GL_FRAMEBUFFER, outFb);
     glViewport(0, 0, outW, outH);
     glBindVertexArray(emptyVao);
     common(post, v.eye, (float)outW, (float)outH);
+#endif
     tex(TU_A, GL_TEXTURE_2D, hdr.tex);
     tex(TU_D, GL_TEXTURE_2D, bloom[0].tex);
     tex(TU_E, GL_TEXTURE_2D, aoB.tex);
+    post.m("uCurToPrev", curToPrev);
     post.v3("uSunS", ss);
     post.f("uVhs", v.vhs);
     post.f("uDof", v.dof);
@@ -3487,7 +4343,17 @@ struct Renderer {
     post.f("uSat", v.sat);
     post.f("uNear", nearZ);
     post.f("uFar", farZ);
+    post.f("uTone", (float)gfx.toneMap);
+    post.f("uMBlur", cut ? 0.f : gfx.blurAmt());
     tri();
+#ifdef __EMSCRIPTEN__
+    glBindFramebuffer(GL_FRAMEBUFFER, outFb);
+    glViewport(0, 0, outW, outH);
+    glBindVertexArray(emptyVao);
+    tex(TU_A, GL_TEXTURE_2D, ldrT.tex);
+    fxaaP.use();
+    tri();
+#endif
     clockStop();
   }
   vec3 roofAt{1e9f, 0, 0};
@@ -3597,7 +4463,11 @@ struct Atlas {  // pages of a texture array. A UV's page is the whole part of it
   std::vector<CGContextRef> ctx;
   int cx = 4, cy = 4, rowH = 0;
   void turn() {
+#ifdef __EMSCRIPTEN__
+    page.push_back((uint8_t *)calloc(1, BYTES));
+#else
     page.push_back((uint8_t *)mmap(nullptr, BYTES, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0));
+#endif
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     ctx.push_back(CGBitmapContextCreate(page.back(), N, N, 8, N * 4, cs, kCGImageAlphaPremultipliedLast));
     CGColorSpaceRelease(cs);
@@ -3636,6 +4506,33 @@ struct Atlas {  // pages of a texture array. A UV's page is the whole part of it
                    nullptr);  // all sizes at once, and every page waited for: else the driver keeps two more copies of the lot, 400 MB
     for (size_t k = 0; k < page.size(); k++) {
       uint8_t *px = page[k];
+#ifdef __EMSCRIPTEN__
+      wasmCgSync(ctx[k]);
+      glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, (GLint)k, N, N, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      std::vector<uint8_t> cur, nxt;
+      const uint8_t *src = px;
+      int sz = N;
+      for (int l = 1; l < 6; l++) {
+        int ns = sz >> 1;
+        nxt.resize((size_t)ns * ns * 4);
+        for (int y = 0; y < ns; y++)
+          for (int x = 0; x < ns; x++) {
+            const uint8_t *p0 = src + ((size_t)(y * 2) * sz + x * 2) * 4;
+            const uint8_t *p1 = p0 + 4;
+            const uint8_t *p2 = p0 + (size_t)sz * 4;
+            const uint8_t *p3 = p2 + 4;
+            uint8_t *d = &nxt[((size_t)y * ns + x) * 4];
+            for (int c = 0; c < 4; c++) d[c] = (uint8_t)(((int)p0[c] + p1[c] + p2[c] + p3[c] + 2) >> 2);
+          }
+        glTexSubImage3D(GL_TEXTURE_2D_ARRAY, l, 0, 0, (GLint)k, ns, ns, 1, GL_RGBA, GL_UNSIGNED_BYTE, nxt.data());
+        cur.swap(nxt);
+        src = cur.data();
+        sz = ns;
+      }
+      ctx[k]->data = nullptr;
+      CGContextRelease(ctx[k]);
+      free(px);
+#else
       for (size_t i = 0; i < BYTES; i += 4) {
         int a = px[i + 3];
         if (a && a < 255)
@@ -3645,13 +4542,20 @@ struct Atlas {  // pages of a texture array. A UV's page is the whole part of it
       glFinish();
       CGContextRelease(ctx[k]);
       munmap(px, BYTES);
+#endif
     }  // from the system and back to it: freed the usual way these pages would stay with the program
+#ifndef __EMSCRIPTEN__
     glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
+#endif
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+#ifdef __EMSCRIPTEN__
+    if (gWasmAniso) glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY_EXT, std::min(16.f, gWasmMaxAniso));
+#else
     glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY_EXT, 16);
+#endif
     page.clear();
     ctx.clear();
     page.shrink_to_fit();
@@ -3828,7 +4732,18 @@ static UI ui;
 static const int AV_N = 14, ST_LO = 33, ST_HI = 60;  // avenues 12..1 (index 0..13), streets by their number
 static const float AV_P = 176, ST_P = 76, AV_X0 = -440, CURB = .14f, WALK_AV = 5, WALK_ST = 5.5f;
 static const float WATER_Y = -2.2f, SHORE_W = -478, SHORE_E = 1908, NJ_SHORE = -1270, NJ_TOP = -1375, NJ_Y = 40, NJ_LOW = 2, RIVERBED = -9;
-static const float MAP_X0 = -1860, MAP_X1 = 1990, MAP_Z0 = -1410, MAP_Z1 = 1120;  // the player is turned back here
+static const float MAP_X0 = -1860, MAP_X1 = 3360, MAP_Z0 = -1410, MAP_Z1 = 1120;  // the player is turned back here
+// Al-Tahlia / Riyadh Saudi Drift District east of the East River, linked by 34th St & 59th St causeways.
+static const float TAHLIA_X0 = 2260, TAHLIA_X1 = 3340, TAHLIA_Z0 = -990, TAHLIA_Z1 = 1070;
+static const float CAUSE_Z0 = -912, CAUSE_Z1 = 988, CAUSE_HW = 14.5f;
+static inline bool inTahlia(float x, float z) { return x >= TAHLIA_X0 && x <= TAHLIA_X1 && z >= TAHLIA_Z0 && z <= TAHLIA_Z1; }
+static inline bool onCauseway(float x, float z) {
+  return x >= SHORE_E - 2 && x <= TAHLIA_X0 + 2 && (fabsf(z - CAUSE_Z0) <= CAUSE_HW + 3.5f || fabsf(z - CAUSE_Z1) <= CAUSE_HW + 3.5f);
+}
+static inline float causewayY(float x) {
+  float u = sat((x - SHORE_E) / (TAHLIA_X0 - SHORE_E));
+  return 8.5f * sinf(u * PI);
+}
 enum Av { A12, A11, A10, A9, A8, A7, A6, A5, AMAD, APARK, ALEX, A3, A2, A1 };
 static const char *AV_NAME[AV_N] = {"12 AV", "11 AV",      "10 AV",   "9 AV",         "8 AV", "7 AV", "AV OF THE AMERICAS",
                                     "5 AV",  "MADISON AV", "PARK AV", "LEXINGTON AV", "3 AV", "2 AV", "1 AV"};
@@ -3853,7 +4768,7 @@ static const float PARK_X0 = 277, PARK_X1 = 779, PARK_Z0 = -1420, PARK_Z1 = -926
 static const vec2 POND{655, -1010};
 static const float POND_R = 46, POND_Y = -.35f;
 static inline bool inPark(float x, float z) { return x > PARK_X0 && x < PARK_X1 && z < PARK_Z1; }
-static inline bool inRiver(float x) { return (x < SHORE_W && x > NJ_SHORE) || x > SHORE_E; }
+static inline bool inRiver(float x, float z = 0) { return (x < SHORE_W && x > NJ_SHORE) || (x > SHORE_E && !inTahlia(x, z)); }
 
 // The bridge: up the 57th Street corridor from 10th Avenue, over 11th and 12th, across the Hudson onto the cliff top.
 static const float BR_Z = -760, BR_HW = 10, BR_OUT = 12.8f, BR_X0 = -98, BR_X1 = -470, BR_X2 = NJ_TOP, BR_Y1 = 28, BR_YM = 43, BR_TOWER_E = -590,
@@ -4220,16 +5135,20 @@ static float parkHill(float x, float z) {
 // Height of the land itself (no kerbs, decks or buildings).
 static float terrainY(float x, float z) {
   if (x >= SHORE_W && x <= SHORE_E) return inPark(x, z) ? parkHill(x, z) : 0;
+  if (inTahlia(x, z)) return 0;
   return x > SHORE_E ? RIVERBED : njY(x, z);
 }
-static inline bool terrainFlat(float x, float z) { return x >= SHORE_W && x <= SHORE_E ? !inPark(x, z) : x < NjLand::CX0 && !inPit(x, z); }
+static inline bool terrainFlat(float x, float z) {
+  if (inTahlia(x, z)) return true;
+  return x >= SHORE_W && x <= SHORE_E ? !inPark(x, z) : x < NjLand::CX0 && !inPit(x, z);
+}
 static vec3 terrainN(float x, float z) {
   if (terrainFlat(x, z)) return {0, 1, 0};
   const float e = .4f;
   return norm(vec3{terrainY(x - e, z) - terrainY(x + e, z), 2 * e, terrainY(x, z - e) - terrainY(x, z + e)});
 }
 static inline float waterY(float x, float z) {
-  return inRiver(x) ? WATER_Y : len(vec2{x, z} - POND) < POND_R + 6 && inPark(x, z) ? POND_Y : -1e9f;
+  return inRiver(x, z) ? WATER_Y : len(vec2{x, z} - POND) < POND_R + 6 && inPark(x, z) ? POND_Y : -1e9f;
 }  // surface height, or far below when there is none
 
 // ---- blocks ----------------------------------------------------------------
@@ -4258,9 +5177,10 @@ enum Special {
   BK_PARK,
   BK_HELMSLEY
 };
-enum District { DS_HELLS, DS_THEATER, DS_GARMENT, DS_MIDTOWN, DS_EAST, DS_TURTLE, DS_UPPER, DS_PIERS, DS_PARK, DS_JERSEY, DS_BRIDGE, DS_RIVER };
+enum District { DS_HELLS, DS_THEATER, DS_GARMENT, DS_MIDTOWN, DS_EAST, DS_TURTLE, DS_UPPER, DS_PIERS, DS_PARK, DS_JERSEY, DS_BRIDGE, DS_RIVER, DS_TAHLIA, DS_CAUSEWAY };
 static const char *DS_NAME[] = {"HELL'S KITCHEN", "THEATER DISTRICT", "GARMENT DISTRICT",     "MIDTOWN",       "MIDTOWN EAST", "TURTLE BAY", "UPPER SIDE",
-                                "HUDSON PIERS",   "CENTRAL PARK",     "PALISADE HEIGHTS, NJ", "HUDSON BRIDGE", "HUDSON RIVER"};
+                                "HUDSON PIERS",   "CENTRAL PARK",     "PALISADE HEIGHTS, NJ", "HUDSON BRIDGE", "HUDSON RIVER", "AL-TAHLIA BLVD",
+                                "AL-TAHLIA CAUSEWAY"};
 typedef std::vector<vec2> Poly;  // convex, counter-clockwise seen from above with x right and z down the page (interior on the left of each edge in x,-z)
 struct Block {
   int id, i, n;
@@ -4325,6 +5245,8 @@ static int specialAt(int i, int n) {
 static int districtAt(vec3 p) {
   if (p.x < NJ_SHORE || onFill(p.x, p.z)) return DS_JERSEY;
   if (fabsf(p.z - BR_Z) < 16 && p.x < BR_X0 && p.y > 4) return DS_BRIDGE;
+  if (inTahlia(p.x, p.z)) return DS_TAHLIA;
+  if (onCauseway(p.x, p.z) && p.y > -1.0f) return DS_CAUSEWAY;
   if (p.x < SHORE_W || p.x > SHORE_E) return p.x < SHORE_W && p.y > -1 ? DS_PIERS : DS_RIVER;
   if (inPark(p.x, p.z)) return DS_PARK;
   if (p.x < avX(A12) + 14) return DS_PIERS;
@@ -4371,7 +5293,7 @@ struct RoadMap {
   int grid[AV_N][ST_HI + 1], join = -1;  // join: where the ramps meet the bridge
   std::vector<std::vector<int>> bin;
   static constexpr float BIN = 48;
-  static const int BX = 82, BZ = 54;  // lanes hashed by where they pass
+  static const int BX = 114, BZ = 54;  // lanes hashed by where they pass
 
   static void seal(Lane &l) {
     l.d.assign(l.p.size(), 0);
@@ -4883,7 +5805,18 @@ struct RoadMap {
   // Street name under a point, for the HUD.
   const char *nameAt(vec3 p) const {
     int l = nearest(p, nullptr, {0, 0, 0}, false, 26);
-    return l < 0 ? "" : road[lane[l].road].name;
+    if (l >= 0) return road[lane[l].road].name;
+    if (onCauseway(p.x, p.z)) return fabsf(p.z - CAUSE_Z0) < fabsf(p.z - CAUSE_Z1) ? "59TH ST CAUSEWAY" : "34TH ST CAUSEWAY";
+    if (inTahlia(p.x, p.z)) {
+      if (p.x > 2740 && p.x < 3180 && p.z > -760 && p.z < 80) return "HAJWALA DRIFT ARENA";
+      if (fabsf(p.x - 2560) < 34) return "AL-RIYADH DRIFTWAY";
+      if (fabsf(p.z - 160) < 30) return "AL-TAHLIA BLVD";
+      if (fabsf(p.z - 988) < 28) return "SOUTH CORNICHE DRIFTWAY";
+      if (fabsf(p.z - (-912)) < 28) return "NORTH CORNICHE BLVD";
+      if (fabsf(p.x - 3220) < 28) return "EAST DESERT RING";
+      return "AL-TAHLIA DISTRICT";
+    }
+    return "";
   }
 };
 static RoadMap gMap;
@@ -27238,26 +28171,30 @@ struct Kit {
         m.ball({x + 14, NJ_Y + (i % 4 ? h : 86.f) + 3, z}, {1.6f, 3.6f, 1.6f}, 7, 6);
       }
     }
-    // across the East River: low works, four striped chimneys, a soft-drink sign in lights, and a cantilever bridge going over
+    // across the East River: preserve northern/southern distant skyline around the playable Al-Tahlia Saudi district
     m.st = S(0x6a6e66, M_STONE, .9f);
-    m.bbox({2160, -9, -3000}, {3400, .4f, 3000}, 4);
+    m.bbox({2160, -9, -3000}, {3440, .4f, -1035}, 4);
+    m.bbox({2160, -9, 1110}, {3440, .4f, 3000}, 4);
+    m.bbox({3440, -9, -3000}, {4400, .4f, 3000}, 4);
     for (int i = 0; i < 360; i++) {
       float x = 2172 + r.f() * r.f() * 900, z = r.r(-2700, 2700), h = r.r(8, 26) + (r.chance(.05f) ? r.r(20, 60) : 0), w = r.r(20, 60), d = r.r(16, 50);
+      if (x < 3440 && z + d > -1045 && z < 1120) continue;
       m.st = S(rgb(r.chance(.5f) ? 0x8a5a48 : 0x8a8478) * r.r(.75f, 1.15f), M_FACADE, .9f, 0, r.chance(.6f) ? 6 / 8.f : r.i(8) / 8.f);
       m.bbox({x, 0, z}, {x + w, h, z + d}, 4);
     }
+    // four striped chimneys, powerhouse and soft-drink sign kept intact on the south waterfront beyond 34th St Causeway
     for (int k = 0; k < 4; k++)
       for (int j = 0; j < 5; j++) {
         m.st = S(j == 4 ? 0xc8301f : j == 3 ? 0xf0ece2 : 0xa8a298, M_STONE, .8f);
-        m.cyl({2205, j * 22.f, -360.f + k * 34}, {2205, j * 22.f + 22, -360.f + k * 34}, 5.4f - j * .4f, 5.0f - j * .4f, 14);
+        m.cyl({2205, j * 22.f, 1180.f + k * 34}, {2205, j * 22.f + 22, 1180.f + k * 34}, 5.4f - j * .4f, 5.0f - j * .4f, 14);
       }
     m.st = S(0x8a8478, M_STONE, .9f);
-    m.bbox({2180, 0, -400}, {2250, 34, -230}, 4);
+    m.bbox({2180, 0, 1140}, {2250, 34, 1310}, 4);
     m.st = S(0x24282a, M_METAL, .6f);
-    for (float z = 64; z < 130; z += 11) {
+    for (float z = 1344; z < 1410; z += 11) {
       m.bbox({2164, 0, z}, {2164.6f, 21, z + .6f}, 4);
     }
-    sign({2163.6f, 6, 60}, {0, 0, 72}, {0, 15, 0}, tTown[29], 1);
+    sign({2163.6f, 6, 1340}, {0, 0, 72}, {0, 15, 0}, tTown[29], 1);
     const float BZ = -1040;
     m.st = S(0x7a7464, M_METAL, .6f);
     auto top = [](float x) {
@@ -27322,10 +28259,16 @@ struct Kit {
     float a = za + (cross_(n + 1) ? stHW(n + 1) : 0), b = zb - (cross_(n) ? stHW(n) : 0);
     if (cross_(n + 1)) m.quad({xk, 0, a}, {xd, 0, a}, {xd, 0, za}, {xk, 0, za});
     if (cross_(n)) m.quad({xk, 0, zb}, {xd, 0, zb}, {xd, 0, b}, {xk, 0, b});
+    // open wide asphalt aprons at 34th St (n=33/34) and 59th St (n=58/59) for the Al-Tahlia Causeways; keep 42nd St ramp untouched
+    const float ea = (n == 33 || n == 58) ? za + CAUSE_HW : za;
+    const float eb = (n == 34 || n == 59) ? zb - CAUSE_HW : zb;
     padPoly({{xk, a}, {xd - .02f, a}, {xd - .02f, b}, {xk, b}}, CURB, S(0xb4aca0, M_SIDEWALK, .9f), S(0xa09a92, M_STONE, .8f, 0, 1), CURB);
-    padPoly({{xe, za}, {SHORE_E, za}, {SHORE_E, zb}, {xe, zb}}, CURB, S(0xb4aca0, M_SIDEWALK, .9f), S(0xa09a92, M_STONE, .8f, 0, 1), CURB);
+    if (eb > ea + 1) padPoly({{xe, ea}, {SHORE_E, ea}, {SHORE_E, eb}, {xe, eb}}, CURB, S(0xb4aca0, M_SIDEWALK, .9f), S(0xa09a92, M_STONE, .8f, 0, 1), CURB);
+    m.st = S(0x434345, M_ASPHALT, .9f);
+    if (ea > za) m.quad({xe, 0, ea}, {SHORE_E, 0, ea}, {SHORE_E, 0, za}, {xe, 0, za});
+    if (eb < zb) m.quad({xe, 0, zb}, {SHORE_E, 0, zb}, {SHORE_E, 0, eb}, {xe, 0, eb});
     m.st = S(0x7c766a, M_STONE, .95f, 0, .6f);
-    m.quad({SHORE_E, RIVERBED, zb}, {SHORE_E, RIVERBED, za}, {SHORE_E, CURB, za}, {SHORE_E, CURB, zb});
+    if (eb > ea + 1) m.quad({SHORE_E, RIVERBED, eb}, {SHORE_E, RIVERBED, ea}, {SHORE_E, CURB, ea}, {SHORE_E, CURB, eb});
     const Finish conc = S(0xb8b0a0, M_STONE, .85f, 0, 1);
     m.st = conc;
     float g0 = za + (cross_(n + 1) ? 16.f : n == 59 ? 24.f : 0), g1 = zb - (cross_(n) ? 16.f : n == 33 ? 24.f : 0);
@@ -27370,7 +28313,7 @@ struct Kit {
     }
     if (!fine) return;
     solidBox({xk, -.5f, a}, {xd, CURB, b}, SF_CONCRETE);
-    solidBox({xe, RIVERBED, za}, {SHORE_E, CURB, zb}, SF_CONCRETE);
+    if (eb > ea + 1) solidBox({xe, RIVERBED, ea}, {SHORE_E, CURB, eb}, SF_CONCRETE);
     solidBox({EDR_X - .2f, 0, g0}, {EDR_X + .2f, .82f, g1}, SF_CONCRETE, true);
     rail({{EDR_X, .84f, g0}, {EDR_X, .84f, g1}}, SF_CONCRETE, "Drive Divider");
     for (float s : {-1.f, 1.f}) {
@@ -27383,21 +28326,23 @@ struct Kit {
       for (float x = xk + 1.2f; x < xk + 1.3f; x += 1)
         for (float z = zb - 8; z < zb; z += 1.1f) line(x - 1, z, x + 1.4f, z, .5f, 0xe8e4d8);
       prop(PR_SIGNAL, {xd - .8f, 0, zb - stHW(n) - .8f}, PI / 2);
-      prop(PR_SIGNAL, {xe + .6f, 0, zb + .1f - stHW(n)}, PI);
+      if (n != 34 && n != 59) prop(PR_SIGNAL, {xe + .6f, 0, zb + .1f - stHW(n)}, PI);
     }
-    const float x = SHORE_E - .4f, ra = n == 41 ? za + 3.3f : za, rb = n == 42 ? zb - 3.3f : zb;
-    {
-      MB q = mb();  // the railing leaves a gap at the end of 42nd Street, where somebody built a ramp
-      q.st = S(0x3c4a4a, M_METAL, .5f, 0, .3f);
-      for (float y : {.4f, .72f, 1.03f}) strut(q, {x, CURB + y, ra}, {x, CURB + y, rb}, y > 1 ? .1f : .04f, .06f);
-      for (float z = ra; z < rb; z += 2.53f) q.box({x, CURB + .5f, z}, {.04f, .5f, .04f}, 12);
+    const float x = SHORE_E - .4f, ra = n == 41 ? za + 3.3f : ea, rb = n == 42 ? zb - 3.3f : eb;
+    if (rb > ra + 1) {
+      {
+        MB q = mb();  // the railing leaves a gap at 42nd St (ramp) and at 34th/59th St (Al-Tahlia Causeways)
+        q.st = S(0x3c4a4a, M_METAL, .5f, 0, .3f);
+        for (float y : {.4f, .72f, 1.03f}) strut(q, {x, CURB + y, ra}, {x, CURB + y, rb}, y > 1 ? .1f : .04f, .06f);
+        for (float z = ra; z < rb; z += 2.53f) q.box({x, CURB + .5f, z}, {.04f, .5f, .04f}, 12);
+      }
+      solidBox({x - .05f, 0, ra}, {x + .05f, CURB + 1.06f, rb}, SF_METAL, true);
+      rail({{x, CURB + 1.08f, ra}, {x, CURB + 1.08f, rb}}, SF_METAL, "East River Railing");
     }
-    solidBox({x - .05f, 0, ra}, {x + .05f, CURB + 1.06f, rb}, SF_METAL, true);
-    rail({{x, CURB + 1.08f, ra}, {x, CURB + 1.08f, rb}}, SF_METAL, "East River Railing");
     ladder({SHORE_E, WATER_Y, za + 38}, 0, CURB - WATER_Y);
     for (float z = za + 8; z < zb - 4; z += 24) {
-      prop(PR_LAMP, {xe + .7f, 0, z}, PI);
-      prop(PR_BENCH, {SHORE_E - 1.6f, CURB, z + 9}, PI / 2);
+      if (z > ea + 2 && z < eb - 2) prop(PR_LAMP, {xe + .7f, 0, z}, PI);
+      if (z + 9 > ea + 2 && z + 9 < eb - 2) prop(PR_BENCH, {SHORE_E - 1.6f, CURB, z + 9}, PI / 2);
       if (fabsf(z - a) > 6) prop(PR_LAMP, {xk + .6f, 0, z + 6}, PI);
       if (r.chance(.6f) && z + 15 > a + 1 && z + 15 < b - 1) prop(PR_TREE_A + r.i(3), {xk + 1.5f, CURB, z + 15});
     }
@@ -27488,7 +28433,7 @@ struct Kit {
   void eastNear(int n) { east(n, true); }
   void eastFar(int n) { east(n, false); }
   // ---- printed matter: two atlas pages ----
-  inline static vec4 tGreen[16], tLine[4], tStars, tSay[64], tTown[32], tRoad[8];
+  inline static vec4 tGreen[16], tLine[4], tStars, tSay[64], tTown[32], tRoad[8], tTahlia[8];
   // Highway sign: green (or another colour) with a white border. lines: text, size, and an optional shield before it.
   static void highway(Paint &p, unsigned bg, std::vector<std::pair<const char *, float>> lines, const char *foot = nullptr) {
     p.all(bg);
@@ -27718,10 +28663,485 @@ struct Kit {
           if (!((r + c) & 1)) star(p, 0xf0ece2, (c + 1) * cw / 10, 500 - ch + (r + 1) * ch / 12, 6.4f, 5, .42f, 0);
     });
   }
+  void paintTahlia() {
+    auto &A = gAtlas;
+    tTahlia[0] = A.add(640, 140, [](Paint &p) {
+      highway(p, 0x0b5d34, {{"AL-TAHLIA BLVD", 54}, {"RIYADH DRIFT DISTRICT", 30}}, "WIDE DRIFT ZONE");
+    });
+    tTahlia[1] = A.add(640, 140, [](Paint &p) {
+      highway(p, 0x0b5d34, {{"AL-RIYADH DRIFTWAY", 50}, {"44M OPEN STRAIGHT", 30}}, "SAHER CAMERAS AHEAD");
+    });
+    tTahlia[2] = A.add(640, 140, [](Paint &p) {
+      p.all(0x16141a);
+      p.frame(0xf2b51d, 10, 5);
+      p.text("HAJWALA DRIFT ARENA", F_IMPACT, 54, 320, 88, 0xf2b51d, 590);
+      p.text("RAMPS  -  360 PAD  -  OPEN TRACK", F_COND, 30, 320, 34, 0xf4eee0, 590);
+    });
+    tTahlia[3] = A.add(480, 110, [](Paint &p) {
+      p.all(0x221912);
+      p.frame(0xdca846, 7, 4);
+      p.text("QAHWA & KARAK", F_IMPACT, 48, 240, 62, 0xf5d68a, 440);
+      p.text("OPEN 24 HOURS  -  AL-TAHLIA", F_HELV, 20, 240, 24, 0xe8dcc4, 440);
+    });
+    tTahlia[4] = A.add(480, 110, [](Paint &p) {
+      p.all(0x7c1d18);
+      p.frame(0xf5c842, 7, 4);
+      p.text("SHAWARMA HOUSE", F_IMPACT, 48, 240, 62, 0xfff4d4, 440);
+      p.text("CHARCOAL GRILL & FRESH JUICE", F_HELV, 20, 240, 24, 0xf5c842, 440);
+    });
+    tTahlia[5] = A.add(480, 110, [](Paint &p) {
+      p.all(0x13202a);
+      p.frame(0xe2b94e, 7, 4);
+      p.text("RIYADH MOTORS", F_IMPACT, 48, 240, 62, 0xf5f2ea, 440);
+      p.text("V8 TUNING  -  DRIFT SPEC  -  NITRO", F_HELV, 20, 240, 24, 0xf0be3e, 440);
+    });
+    tTahlia[6] = A.add(420, 120, [](Paint &p) {
+      p.all(0xf0ece0);
+      p.frame(0x1b1b1e, 8, 4);
+      p.fill(0xc4281e, 14, 70, 392, 36);
+      p.text("SAHER SPEED ZONE", F_IMPACT, 28, 210, 88, 0xffffff, 380);
+      p.text("MAX 120 KM/H  (FLASH!)", F_COND, 34, 210, 38, 0x1b1b1e, 380);
+    });
+    tTahlia[7] = A.add(520, 120, [](Paint &p) {
+      highway(p, 0x0b5d34, {{"AL-MAMLAKA TOWER", 44}, {"KINGDOM CIRCLE", 28}}, "EAST CORNICHE");
+    });
+  }
+  void datePalm(float x, float y, float z, float h, bool fine) {
+    MB m = mb();
+    int segs = fine ? 5 : 3;
+    float leanX = sinf(x * .17f + z * .11f) * .45f, leanZ = cosf(x * .13f - z * .19f) * .45f;
+    m.st = S(0x7c5a3c, M_STONE, .92f, 0, .5f);
+    for (int i = 0; i < segs; i++) {
+      float t0 = (float)i / segs, t1 = (float)(i + 1) / segs;
+      vec3 a{x + leanX * t0 * t0, y + h * t0, z + leanZ * t0 * t0};
+      vec3 b{x + leanX * t1 * t1, y + h * t1, z + leanZ * t1 * t1};
+      m.cyl(a, b, lerp(.36f, .20f, t0), lerp(.36f, .20f, t1), fine ? 7 : 5);
+    }
+    vec3 top{x + leanX, y + h, z + leanZ};
+    m.st = S(0x3a6e2e, M_LEAF, .82f);
+    int fronds = fine ? 8 : 5;
+    for (int i = 0; i < fronds; i++) {
+      float a = TAU * i / fronds + (x + z) * .03f;
+      vec3 d{cosf(a), 0, sinf(a)}, s{-d.z, 0, d.x};
+      vec3 p1 = top + d * 1.4f + vec3{0, .85f, 0};
+      vec3 p2 = top + d * 3.1f + vec3{0, .15f, 0};
+      vec3 p3 = top + d * 4.2f + vec3{0, -.95f, 0};
+      m.quad(top - s * .22f, top + s * .22f, p1 + s * .42f, p1 - s * .42f);
+      m.quad(p1 - s * .42f, p1 + s * .42f, p2 + s * .34f, p2 - s * .34f);
+      m.quad(p2 - s * .34f, p2 + s * .34f, p3 + s * .08f, p3 - s * .08f);
+    }
+    if (fine) solid(SOL_CYL, {x, 0, z}, {.38f, 0, .38f}, 0, y, y + h * .8f, y + h * .8f, SF_WOOD, true);
+  }
+  void saudiLamp(float x, float y, float z, float yaw, bool fine) {
+    MB m = mb();
+    m.X = mAt({x, y, z}, yaw);
+    m.st = S(0x282624, M_METAL, .45f);
+    m.cyl({0, 0, 0}, {0, 8.6f, 0}, .18f, .11f, fine ? 7 : 5);
+    m.st = S(0xd6a642, M_METAL, .35f);
+    m.bbox({-.26f, 0, -.26f}, {.26f, .9f, .26f}, 4);
+    for (float s : {-1.f, 1.f}) {
+      strut(m, {0, 8.2f, 0}, {s * 2.1f, 9.1f, 0}, .08f, .08f);
+      m.st = S(0xffe09c, M_GLOW, .25f, 1);
+      m.bbox({s * 2.1f - .38f, 8.95f, -.18f}, {s * 2.1f + .38f, 9.16f, .18f});
+      m.st = S(0xd6a642, M_METAL, .35f);
+    }
+    if (fine) {
+      solidBox({x - .26f, y, z - .26f}, {x + .26f, y + 6.5f, z + .26f}, SF_METAL, true);
+      lights.push_back({{x, y + 8.6f, z}, {1.0f, .82f, .48f}, 24.f, 1.35f});
+    }
+  }
+  void causeway(int idx, bool fine) {
+    // idx: 0 = 59th West, 1 = 59th East, 2 = 34th West, 3 = 34th East
+    const float cz = (idx < 2) ? CAUSE_Z0 : CAUSE_Z1;
+    const float x0 = (idx & 1) ? (SHORE_E + TAHLIA_X0) * .5f : SHORE_E;
+    const float x1 = (idx & 1) ? TAHLIA_X0 : (SHORE_E + TAHLIA_X0) * .5f;
+    const int N = fine ? 16 : 8;
+    const float dx = (x1 - x0) / N;
+    MB m = mb();
+    for (int i = 0; i < N; i++) {
+      float xa = x0 + i * dx, xb = xa + dx;
+      float ya = causewayY(xa), yb = causewayY(xb);
+      m.st = S(0x3a3b3e, M_ASPHALT, .88f);
+      m.quad({xa, ya, cz + CAUSE_HW}, {xb, yb, cz + CAUSE_HW}, {xb, yb, cz - CAUSE_HW}, {xa, ya, cz - CAUSE_HW});
+      // sandstone-gold deck fascia & underside
+      m.st = S(0xdcc59e, M_STONE, .82f, 0, .8f);
+      m.quad({xa, ya - 1.3f, cz - CAUSE_HW - 1.1f}, {xb, yb - 1.3f, cz - CAUSE_HW - 1.1f}, {xb, yb - 1.3f, cz + CAUSE_HW + 1.1f},
+             {xa, ya - 1.3f, cz + CAUSE_HW + 1.1f});
+      for (float s : {-1.f, 1.f}) {
+        float ze = cz + s * CAUSE_HW, zo = cz + s * (CAUSE_HW + 1.0f);
+        m.st = S(0xdcc59e, M_STONE, .82f, 0, .8f);
+        m.quad({xa, ya - 1.3f, s > 0 ? zo : ze}, {xb, yb - 1.3f, s > 0 ? zo : ze}, {xb, yb + 1.1f, s > 0 ? zo : ze}, {xa, ya + 1.1f, s > 0 ? zo : ze});
+        m.quad({xa, ya + 1.1f, std::max(ze, zo)}, {xb, yb + 1.1f, std::max(ze, zo)}, {xb, yb + 1.1f, std::min(ze, zo)}, {xa, ya + 1.1f, std::min(ze, zo)});
+        m.st = S(0xf0c250, M_GLOW, .3f, 1);
+        m.quad({xa, ya + .95f, ze - s * .04f}, {xb, yb + .95f, ze - s * .04f}, {xb, yb + 1.07f, ze - s * .04f}, {xa, ya + 1.07f, ze - s * .04f});
+      }
+      if (fine) {
+        // smooth sloped deck collision + side concrete barriers
+        solid(SOL_WEDGE, {(xa + xb) * .5f, 0, cz}, {dx * .5f + .06f, 0, CAUSE_HW + .2f}, 0, std::min(ya, yb) - 1.4f, ya, yb, SF_ASPHALT);
+        for (float s : {-1.f, 1.f}) {
+          float zb = cz + s * (CAUSE_HW + .55f);
+          solid(SOL_WEDGE, {(xa + xb) * .5f, 0, zb}, {dx * .5f + .06f, 0, .55f}, 0, std::min(ya, yb) - .5f, ya + 1.15f, yb + 1.15f, SF_CONCRETE, true);
+        }
+        // crisp white edge stripes & center double gold drift line
+        m.st = S(0xf0ece0, M_PAINT, .8f);
+        for (float s : {-1.f, 1.f}) {
+          float zl = cz + s * (CAUSE_HW - .6f);
+          m.quad({xa, ya + .03f, zl + .14f}, {xb, yb + .03f, zl + .14f}, {xb, yb + .03f, zl - .14f}, {xa, ya + .03f, zl - .14f});
+          if (i & 1) {
+            float zm = cz + s * 6.8f;
+            m.quad({xa, ya + .03f, zm + .10f}, {xb, yb + .03f, zm + .10f}, {xb, yb + .03f, zm - .10f}, {xa, ya + .03f, zm - .10f});
+          }
+        }
+        m.st = S(0xe8b52c, M_PAINT, .8f);
+        m.quad({xa, ya + .03f, cz + .16f}, {xb, yb + .03f, cz + .16f}, {xb, yb + .03f, cz - .16f}, {xa, ya + .03f, cz - .16f});
+      }
+    }
+    // Iconic Saudi white-and-gold cable-stayed diamond pylon in each half
+    float px = (idx & 1) ? 2158.f : 2010.f, py = causewayY(px), topY = py + 52.f;
+    m.st = S(0xeee6d4, M_STONE, .75f, 0, .9f);
+    for (float s : {-1.f, 1.f}) {
+      float zFoot = cz + s * (CAUSE_HW + 2.2f);
+      m.bbox({px - 2.6f, RIVERBED, zFoot - 2.0f}, {px + 2.6f, py, zFoot + 2.0f}, 4);
+      strut(m, {px, py - .5f, zFoot}, {px, topY, cz + s * 4.5f}, 2.1f, 2.1f);
+    }
+    m.st = S(0xdca83c, M_METAL, .35f);
+    m.bbox({px - 1.5f, topY - 4.0f, cz - 7.5f}, {px + 1.5f, topY - .8f, cz + 7.5f});
+    m.st = S(0xffe49c, M_GLOW, .2f, 1);
+    m.bbox({px - .5f, topY - .8f, cz - 4.8f}, {px + .5f, topY + 2.6f, cz + 4.8f});
+    // stay cables
+    m.st = S(0xdad4c6, M_METAL, .45f);
+    for (int k = 1; k <= 5; k++)
+      for (float sideX : {-1.f, 1.f})
+        for (float s : {-1.f, 1.f}) {
+          float cx = px + sideX * k * 15.f;
+          if (cx < x0 + 2 || cx > x1 - 2) continue;
+          strut(m, {px, topY - 3.0f - k * 2.4f, cz + s * 5.2f}, {cx, causewayY(cx) + .8f, cz + s * (CAUSE_HW + .6f)}, .12f, .12f);
+        }
+    // Overhead Saudi highway gantry on the eastern span welcoming drivers into Al-Tahlia
+    if (idx & 1) {
+      float gx = 2236.f, gy = causewayY(gx);
+      m.st = S(0xd4cfc4, M_METAL, .5f);
+      for (float s : {-1.f, 1.f}) m.bbox({gx - .45f, gy, cz + s * (CAUSE_HW + .7f) - .45f}, {gx + .45f, gy + 9.2f, cz + s * (CAUSE_HW + .7f) + .45f});
+      m.bbox({gx - .4f, gy + 7.2f, cz - CAUSE_HW - .9f}, {gx + .4f, gy + 9.2f, cz + CAUSE_HW + .9f});
+      board({gx - .52f, gy + 6.8f, cz - 10.f}, {0, 0, 20.f}, {0, 4.2f, 0}, tTahlia[0], .12f);
+      board({gx + .52f, gy + 6.8f, cz + 10.f}, {0, 0, -20.f}, {0, 4.2f, 0}, tTahlia[1], .12f);
+    }
+    if (fine) {
+      for (float lx = x0 + 24; lx < x1 - 12; lx += 44) {
+        float ly = causewayY(lx);
+        lights.push_back({{lx, ly + 8.5f, cz}, {1.0f, .84f, .52f}, 28.f, 1.4f});
+      }
+    }
+  }
+  void causewayNear(int idx) { causeway(idx, true); }
+  void causewayFar(int idx) { causeway(idx, false); }
+  // ---- Al-Tahlia / Riyadh Saudi Drift District (6 x 10 streaming tiles) ----
+  static bool tahliaRoad(float x, float z) {
+    // 3 Grand Palm-Fountain Roundabouts (R = 54m blacktop apron)
+    for (float rz : {CAUSE_Z0, 160.f, CAUSE_Z1})
+      if (len(vec2{x - 2560.f, z - rz}) < 54.f) return true;
+    // 44m-wide Riyadh Drift Straight (x = 2538..2582)
+    if (fabsf(x - 2560.f) <= 22.f && z >= CAUSE_Z0 - 18.f && z <= CAUSE_Z1 + 18.f) return true;
+    // 40m-wide Al-Tahlia Blvd (z = 140..180)
+    if (fabsf(z - 160.f) <= 20.f && x >= TAHLIA_X0 && x <= 3240.f) return true;
+    // 36m-wide South & North Corniche Driftways
+    if ((fabsf(z - CAUSE_Z1) <= 18.f || fabsf(z - CAUSE_Z0) <= 18.f) && x >= TAHLIA_X0 && x <= 3240.f) return true;
+    // 36m-wide East Desert Ring (x = 3202..3238)
+    if (fabsf(x - 3220.f) <= 18.f && z >= CAUSE_Z0 - 18.f && z <= CAUSE_Z1 + 18.f) return true;
+    // Hajwala Drift & Stunt Arena mega-pad + 40m wide feeder entries
+    if (x >= 2750.f && x <= 3180.f && z >= -750.f && z <= 70.f) return true;
+    if (x >= 2560.f && x <= 2765.f && fabsf(z - (-340.f)) <= 22.f) return true;
+    if (z >= 60.f && z <= 170.f && fabsf(x - 2960.f) <= 22.f) return true;
+    if (x >= 3170.f && x <= 3220.f && fabsf(z - (-340.f)) <= 22.f) return true;
+    return false;
+  }
+  void tahlia(int ix, int iz, bool fine) {
+    const float TW = (TAHLIA_X1 - TAHLIA_X0) / 6.f, TD = (TAHLIA_Z1 - TAHLIA_Z0) / 10.f;
+    const float x0 = TAHLIA_X0 + ix * TW, x1 = x0 + TW, z0 = TAHLIA_Z0 + iz * TD, z1 = z0 + TD;
+    MB m = mb();
+    // Base asphalt tarmac across the entire tile at y = 0 (zero holes, silky drifting everywhere)
+    m.st = S(0x3a3b3e, M_ASPHALT, .88f);
+    m.quad({x0, 0, z1}, {x1, 0, z1}, {x1, 0, z0}, {x0, 0, z0});
+    // Sandstone coastal seawall around the island perimeter
+    auto wall = [&](vec3 a, vec3 b) {
+      m.st = S(0xdcc7a0, M_STONE, .86f, 0, .7f);
+      m.quad({a.x, RIVERBED, a.z}, {b.x, RIVERBED, b.z}, {b.x, CURB, b.z}, {a.x, CURB, a.z});
+    };
+    if (ix == 0) {
+      // Leave open gaps at the two Causeways
+      for (int s = 0; s < 10; s++) {
+        float za = lerp(z0, z1, s / 10.f), zb = lerp(z0, z1, (s + 1) / 10.f), zm = (za + zb) * .5f;
+        if (fabsf(zm - CAUSE_Z0) < CAUSE_HW + 1 || fabsf(zm - CAUSE_Z1) < CAUSE_HW + 1) continue;
+        wall({TAHLIA_X0, 0, zb}, {TAHLIA_X0, 0, za});
+        m.st = S(0xdcc7a0, M_STONE, .85f, 0, .8f);
+        m.bbox({TAHLIA_X0, 0, za}, {TAHLIA_X0 + 1.1f, .9f, zb});
+        if (fine) solidBox({TAHLIA_X0 - .1f, 0, za}, {TAHLIA_X0 + 1.1f, .95f, zb}, SF_CONCRETE, true);
+      }
+    }
+    if (ix == 5) {
+      wall({TAHLIA_X1, 0, z0}, {TAHLIA_X1, 0, z1});
+      m.st = S(0xdcc7a0, M_STONE, .85f, 0, .8f);
+      m.bbox({TAHLIA_X1 - 1.1f, 0, z0}, {TAHLIA_X1, .9f, z1});
+      if (fine) solidBox({TAHLIA_X1 - 1.1f, 0, z0}, {TAHLIA_X1 + .1f, .95f, z1}, SF_CONCRETE, true);
+    }
+    if (iz == 0) {
+      wall({x0, 0, TAHLIA_Z0}, {x1, 0, TAHLIA_Z0});
+      m.st = S(0xdcc7a0, M_STONE, .85f, 0, .8f);
+      m.bbox({x0, 0, TAHLIA_Z0}, {x1, .9f, TAHLIA_Z0 + 1.1f});
+      if (fine) solidBox({x0, 0, TAHLIA_Z0 - .1f}, {x1, .95f, TAHLIA_Z0 + 1.1f}, SF_CONCRETE, true);
+    }
+    if (iz == 9) {
+      wall({x1, 0, TAHLIA_Z1}, {x0, 0, TAHLIA_Z1});
+      m.st = S(0xdcc7a0, M_STONE, .85f, 0, .8f);
+      m.bbox({x0, 0, TAHLIA_Z1 - 1.1f}, {x1, .9f, TAHLIA_Z1});
+      if (fine) solidBox({x0, 0, TAHLIA_Z1 - 1.1f}, {x1, .95f, TAHLIA_Z1 + .1f}, SF_CONCRETE, true);
+    }
+    auto has = [&](float x, float z) { return x >= x0 && x < x1 && z >= z0 && z < z1; };
+    // Crisp road stripes, Saudi double-arm streetlamps & Saher Speed Trap camera poles
+    if (fine) {
+      if (2560.f >= x0 - 24 && 2560.f <= x1 + 24) {
+        float za = std::max(z0, CAUSE_Z0 + 54.f), zb = std::min(z1, CAUSE_Z1 - 54.f);
+        for (float z = floorf(za / 16) * 16; z < zb; z += 16) {
+          if (fabsf(z - 160.f) < 58.f) continue;
+          line(2560.f - .3f, z, 2560.f - .3f, z + 12, .14f, 0xebb830);
+          line(2560.f + .3f, z, 2560.f + .3f, z + 12, .14f, 0xebb830);
+          for (float s : {-1.f, 1.f}) {
+            line(2560.f + s * 7.2f, z, 2560.f + s * 7.2f, z + 6.5f, .12f, 0xf2eee4);
+            line(2560.f + s * 14.4f, z, 2560.f + s * 14.4f, z + 6.5f, .12f, 0xf2eee4);
+            line(2560.f + s * 21.4f, z, 2560.f + s * 21.4f, z + 15.8f, .16f, 0xf2eee4);
+          }
+          if (((int)roundf(z) & 32) == 0 && fabsf(z - (-340.f)) > 26.f) {
+            saudiLamp(2535.f, CURB, z, 0, fine);
+            saudiLamp(2585.f, CURB, z, PI, fine);
+          }
+        }
+      }
+      if (160.f >= z0 - 22 && 160.f <= z1 + 22) {
+        float xa = std::max(x0, TAHLIA_X0 + 8.f), xb = std::min(x1, 3200.f);
+        for (float x = floorf(xa / 16) * 16; x < xb; x += 16) {
+          if (fabsf(x - 2560.f) < 58.f) continue;
+          line(x, 160.f - .3f, x + 12, 160.f - .3f, .14f, 0xebb830);
+          line(x, 160.f + .3f, x + 12, 160.f + .3f, .14f, 0xebb830);
+          for (float s : {-1.f, 1.f}) {
+            line(x, 160.f + s * 9.5f, x + 6.5f, 160.f + s * 9.5f, .12f, 0xf2eee4);
+            line(x, 160.f + s * 19.3f, x + 15.8f, 160.f + s * 19.3f, .16f, 0xf2eee4);
+          }
+          if (((int)roundf(x) & 32) == 0 && fabsf(x - 2960.f) > 26.f) {
+            saudiLamp(x, CURB, 137.5f, PI / 2, fine);
+            saudiLamp(x, CURB, 182.5f, -PI / 2, fine);
+          }
+        }
+      }
+      if (3220.f >= x0 - 22 && 3220.f <= x1 + 22) {
+        float za = std::max(z0, CAUSE_Z0 + 18.f), zb = std::min(z1, CAUSE_Z1 - 18.f);
+        for (float z = floorf(za / 18) * 18; z < zb; z += 18) {
+          line(3220.f, z, 3220.f, z + 11, .16f, 0xebb830);
+          for (float s : {-1.f, 1.f}) line(3220.f + s * 17.4f, z, 3220.f + s * 17.4f, z + 17.8f, .14f, 0xf2eee4);
+        }
+      }
+      for (float cz : {CAUSE_Z0, CAUSE_Z1})
+        if (cz >= z0 - 22 && cz <= z1 + 22) {
+          float xa = std::max(x0, TAHLIA_X0 + 4.f), xb = std::min(x1, 3202.f);
+          for (float x = floorf(xa / 18) * 18; x < xb; x += 18) {
+            if (fabsf(x - 2560.f) < 58.f) continue;
+            line(x, cz, x + 11, cz, .16f, 0xebb830);
+            for (float s : {-1.f, 1.f}) line(x, cz + s * 17.4f, x + 17.8f, cz + s * 17.4f, .14f, 0xf2eee4);
+          }
+        }
+      // Saher roadside speed-camera boxes + warning signs along Riyadh Straight
+      for (float sz : {560.f, -460.f}) {
+        if (!has(2535.f, sz)) continue;
+        m.st = S(0xe8e4d8, M_METAL, .45f);
+        m.bbox({2534.5f, CURB, sz - .35f}, {2535.4f, CURB + 3.2f, sz + .35f});
+        m.st = S(0xff3824, M_GLOW, .2f, 1);
+        m.bbox({2535.3f, CURB + 2.4f, sz - .25f}, {2535.5f, CURB + 2.85f, sz + .25f});
+        board({2534.8f, CURB + 3.4f, sz - 2.6f}, {0, 0, 5.2f}, {0, 1.6f, 0}, tTahlia[6], .08f);
+      }
+    }
+    // ---- 3 Grand Saudi Palm-Fountain Roundabouts ----
+    for (int ri = 0; ri < 3; ri++) {
+      const float rz = ri == 0 ? CAUSE_Z0 : ri == 1 ? 160.f : CAUSE_Z1;
+      if (!has(2560.f, rz)) continue;
+      const int S_N = fine ? 28 : 14;
+      for (int i = 0; i < S_N; i++) {
+        float a0 = TAU * i / S_N, a1 = TAU * (i + 1) / S_N;
+        if (fine && (i & 1)) line(2560 + cosf(a0) * 34, rz + sinf(a0) * 34, 2560 + cosf(a1) * 34, rz + sinf(a1) * 34, .18f, 0xebb830);
+        if (fine) line(2560 + cosf(a0) * 51, rz + sinf(a0) * 51, 2560 + cosf(a1) * 51, rz + sinf(a1) * 51, .22f, 0xf2eee4);
+      }
+      m.st = S(0xe2cca4, M_STONE, .82f, 0, .9f);
+      m.cyl({2560, 0, rz}, {2560, .65f, rz}, 15.2f, 14.8f, S_N);
+      m.st = S(0x407234, M_GRASS, .92f);
+      m.cyl({2560, .65f, rz}, {2560, .92f, rz}, 13.6f, 13.4f, S_N);
+      m.st = S(0x289098, M_RIVER, .08f, 0, .4f);
+      m.cyl({2560, .92f, rz}, {2560, 1.35f, rz}, 7.6f, 7.6f, S_N);
+      m.st = S(0xefe4cc, M_STONE, .7f, 0, 1);
+      m.cyl({2560, 1.3f, rz}, {2560, 14.5f, rz}, 2.2f, .75f, 8);
+      m.st = S(0xf0be3e, M_GLOW, .25f, 1);
+      m.ball({2560, 16.0f, rz}, {1.6f, 2.2f, 1.6f}, 8, 6);
+      for (int k = 0; k < 6; k++) {
+        float a = TAU * k / 6 + .3f;
+        datePalm(2560 + cosf(a) * 10.6f, .9f, rz + sinf(a) * 10.6f, 10.5f, fine);
+      }
+      if (fine) {
+        solid(SOL_CYL, {2560, 0, rz}, {15.0f, 0, 15.0f}, 0, 0, .85f, .85f, SF_CONCRETE);
+        solid(SOL_CYL, {2560, 0, rz}, {2.4f, 0, 2.4f}, 0, .8f, 15.f, 15.f, SF_CONCRETE);
+        lights.push_back({{2560, 16.5f, rz}, {1.0f, .84f, .44f}, 54.f, 1.9f});
+      }
+    }
+    // ---- Landmark: 215m Al-Mamlaka (Kingdom-Style) Sky-Bridge Tower at (2395, -340) ----
+    if (has(2395.f, -340.f)) {
+      const float tx = 2395.f, tz = -340.f;
+      m.st = S(0xe8d7b6, M_STONE, .8f, 0, .9f);
+      m.bbox({tx - 58, 0, tz - 68}, {tx + 58, 12, tz + 68}, 4);
+      m.st = S(0x204a5c, M_CURTAIN, .12f, 0, .85f);
+      m.bbox({tx - 44, 12, tz - 52}, {tx + 44, 24, tz + 52}, 4);
+      const int ST = fine ? 10 : 5;
+      for (int i = 0; i < ST; i++) {
+        float y0 = lerp(24.f, 148.f, i / (float)ST), y1 = lerp(24.f, 148.f, (i + 1) / (float)ST);
+        float t = (i + .5f) / ST, w = lerp(34.f, 24.f, t), d = lerp(18.f, 14.f, t);
+        m.st = S(0x7ca2b4, M_CURTAIN, .16f, 0, 0);
+        m.bbox({tx - d, y0, tz - w}, {tx + d, y1, tz + w}, 4);
+        m.st = S(0xeee4ce, M_STONE, .72f, 0, .9f);
+        m.bbox({tx - d - .6f, y0, tz - w - .8f}, {tx + d + .6f, y1, tz - w + 2.4f}, 4);
+        m.bbox({tx - d - .6f, y0, tz + w - 2.4f}, {tx + d + .6f, y1, tz + w + .8f}, 4);
+      }
+      for (float s : {-1.f, 1.f}) {
+        for (int i = 0; i < 6; i++) {
+          float t = i / 6.f, y0 = 148 + i * 10.f, y1 = y0 + 10.2f;
+          float zIn = tz + s * lerp(7.f, 15.f, t), zOut = tz + s * lerp(24.f, 19.5f, t);
+          float za = std::min(zIn, zOut), zb = std::max(zIn, zOut);
+          m.st = S(0xeee4ce, M_STONE, .68f, 0, 1);
+          m.bbox({tx - 12.f, y0, za}, {tx + 12.f, y1, zb}, 4);
+        }
+      }
+      m.st = S(0xdca83c, M_METAL, .3f);
+      m.bbox({tx - 5.f, 204, tz - 21}, {tx + 5.f, 214, tz + 21});
+      m.st = S(0xffe6a0, M_GLOW, .2f, 1);
+      m.bbox({tx - 5.4f, 207, tz - 18}, {tx + 5.4f, 211, tz + 18});
+      board({tx + 58.4f, 5.f, tz - 16}, {0, 0, 32}, {0, 7.2f, 0}, tTahlia[7], .2f);
+      if (fine) {
+        solidBox({tx - 58, 0, tz - 68}, {tx + 58, 24, tz + 68}, SF_CONCRETE);
+        solidBox({tx - 20, 24, tz - 36}, {tx + 20, 214, tz + 36}, SF_CONCRETE);
+        lights.push_back({{tx, 212, tz}, {1.0f, .86f, .52f}, 90.f, 2.2f});
+      }
+    }
+    // ---- Landmark: Hajwala Drift & Stunt Arena (x = 2750..3180, z = -750..70) ----
+    if (x1 > 2748 && x0 < 3182 && z1 > -752 && z0 < 72) {
+      if (has(2756.f, -340.f)) {
+        m.st = S(0x28262a, M_METAL, .45f);
+        for (float s : {-1.f, 1.f}) m.bbox({2752, 0, -340 + s * 22.f - 1.f}, {2756, 12.5f, -340 + s * 22.f + 1.f});
+        m.bbox({2752, 10.5f, -363}, {2756, 13.0f, -317});
+        board({2751.7f, 8.6f, -356}, {0, 0, 32}, {0, 6.2f, 0}, tTahlia[2], .2f);
+        board({2756.3f, 8.6f, -324}, {0, 0, -32}, {0, 6.2f, 0}, tTahlia[2], .2f);
+        if (fine) {
+          for (float s : {-1.f, 1.f}) solidBox({2752, 0, -340 + s * 22.f - 1.f}, {2756, 12.5f, -340 + s * 22.f + 1.f}, SF_METAL);
+        }
+      }
+      if (fine) {
+        for (float cz : {-510.f, -170.f}) {
+          if (has(2965.f, cz)) {
+            for (int i = 0; i < 36; i++) {
+              float a0 = TAU * i / 36, a1 = TAU * (i + 1) / 36;
+              line(2965 + cosf(a0) * 110, cz + sinf(a0) * 110, 2965 + cosf(a1) * 110, cz + sinf(a1) * 110, .35f, (i & 1) ? 0xf2b51d : 0xf4eee0);
+              line(2965 + cosf(a0) * 46, cz + sinf(a0) * 46, 2965 + cosf(a1) * 46, cz + sinf(a1) * 46, .28f, 0xf2b51d);
+            }
+          }
+        }
+      }
+      struct ARamp {
+        float x, z, yaw, len, hw, h;
+      };
+      static const ARamp aramps[] = {
+          {2890, -340, 0, 18, 7.5f, 4.4f},        {3040, -340, PI, 18, 7.5f, 4.4f},
+          {2965, -590, PI / 2, 16, 7.0f, 3.8f},   {2965, -90, -PI / 2, 16, 7.0f, 3.8f},
+          {2835, -180, .35f, 15, 6.2f, 3.2f},     {3095, -500, -2.75f, 15, 6.2f, 3.2f},
+      };
+      for (const ARamp &rp : aramps) {
+        if (!has(rp.x, rp.z)) continue;
+        float hl = rp.len * .5f;
+        MB q = mb();
+        q.X = mAt({rp.x, 0, rp.z}, rp.yaw);
+        q.st = S(0xe8b52c, M_METAL, .5f);
+        q.quad({-hl, 0, rp.hw}, {hl, rp.h, rp.hw}, {hl, rp.h, -rp.hw}, {-hl, 0, -rp.hw});
+        q.st = S(0x2c2b30, M_STONE, .85f);
+        q.quad({hl, 0, rp.hw}, {hl, rp.h, rp.hw}, {hl, rp.h, -rp.hw}, {hl, 0, -rp.hw});
+        q.quad({-hl, 0, rp.hw}, {hl, 0, rp.hw}, {hl, rp.h, rp.hw}, {-hl, 0, rp.hw});
+        q.quad({-hl, 0, -rp.hw}, {hl, rp.h, -rp.hw}, {hl, 0, -rp.hw}, {-hl, 0, -rp.hw});
+        if (fine) {
+          solid(SOL_WEDGE, {rp.x, 0, rp.z}, {hl, 0, rp.hw}, rp.yaw, -.4f, 0.f, rp.h, SF_METAL);
+          vec3 r0 = xform(q.X, {-hl, .1f, rp.hw}), r1 = xform(q.X, {hl, rp.h + .1f, rp.hw});
+          rail({r0, r1}, SF_METAL, "Hajwala Launch Rail");
+        }
+      }
+      for (float fx : {2775.f, 3155.f})
+        for (float fz : {-720.f, 45.f}) {
+          if (!has(fx, fz)) continue;
+          m.st = S(0x3a3e44, M_METAL, .5f);
+          m.cyl({fx, 0, fz}, {fx, 34, fz}, .85f, .45f, 8);
+          m.bbox({fx - 4.5f, 33.5f, fz - 1.2f}, {fx + 4.5f, 36.2f, fz + 1.2f});
+          m.st = S(0xfff0cc, M_GLOW, .2f, 1);
+          m.bbox({fx - 4.0f, 33.8f, fz - 1.4f}, {fx + 4.0f, 35.8f, fz + 1.4f});
+          if (fine) {
+            solidBox({fx - 1.f, 0, fz - 1.f}, {fx + 1.f, 34, fz + 1.f}, SF_METAL);
+            lights.push_back({{fx, 33, fz}, {1.0f, .92f, .72f}, 95.f, 2.0f});
+          }
+        }
+    }
+    // ---- Riyadh Sandstone Arcades, Villas & Palm Boulevards on non-road parcels ----
+    Rng r(ix * 131 + iz * 37 + 901);
+    const unsigned sand[] = {0xe8d9be, 0xdcc49c, 0xf0e4ce, 0xcfb286, 0xe4d2b2};
+    for (int px = 0; px < 3; px++)
+      for (int pz = 0; pz < 3; pz++) {
+        float ax = lerp(x0, x1, px / 3.f) + 6, bx = lerp(x0, x1, (px + 1) / 3.f) - 6;
+        float az = lerp(z0, z1, pz / 3.f) + 6, bz = lerp(z0, z1, (pz + 1) / 3.f) - 6;
+        float cx = (ax + bx) * .5f, cz = (az + bz) * .5f;
+        bool blocked = false;
+        for (float sx : {ax - 5, cx, bx + 5})
+          for (float sz : {az - 5, cz, bz + 5})
+            if (tahliaRoad(sx, sz) || sx < TAHLIA_X0 + 10 || sx > TAHLIA_X1 - 10 || sz < TAHLIA_Z0 + 10 || sz > TAHLIA_Z1 - 10 ||
+                (sx > 2315 && sx < 2475 && sz > -430 && sz < -250)) {
+              blocked = true;
+              break;
+            }
+        if (blocked) continue;
+        padPoly({{ax, az}, {bx, az}, {bx, bz}, {ax, bz}}, CURB, S(0xdfd0b4, M_SIDEWALK, .9f), S(0xc8b48e, M_STONE, .85f, 0, .9f), CURB);
+        if (fine) solidBox({ax, -.4f, az}, {bx, CURB, bz}, SF_CONCRETE);
+        if (r.chance(.22f)) {
+          m.st = S(0x427034, M_GRASS, .92f);
+          m.bbox({ax + 5, CURB, az + 5}, {bx - 5, CURB + .18f, bz - 5}, 4);
+          for (int k = 0; k < 4; k++) datePalm(r.r(ax + 8, bx - 8), CURB, r.r(az + 8, bz - 8), r.r(8.5f, 13.f), fine);
+          continue;
+        }
+        float mx = ax + 6, nx = bx - 6, mz = az + 6, nz = bz - 6;
+        float H = r.chance(.22f) ? r.r(34, 68) : r.r(12, 26);
+        unsigned col = sand[r.i(5)];
+        m.st = S(col, M_STONE, .82f, 0, .85f);
+        m.bbox({mx, CURB, mz}, {nx, CURB + H, nz}, 4);
+        m.st = S(0xf4ead4, M_STONE, .75f, 0, 1);
+        m.bbox({mx - .35f, CURB + H - .8f, mz - .35f}, {nx + .35f, CURB + H + 1.1f, nz + .35f}, 12);
+        m.st = S(0x22323a, M_CURTAIN, .16f, 0, 0);
+        for (float y = CURB + 6.5f; y < CURB + H - 2.5f; y += 4.6f)
+          m.bbox({mx - .12f, y, mz - .12f}, {nx + .12f, y + 2.4f, nz + .12f}, 12);
+        m.st = S(0x3a2e22, M_STONE, .78f, 0, .5f);
+        m.bbox({mx - .12f, CURB + .2f, mz - .12f}, {nx + .12f, CURB + 4.0f, nz + .12f}, 12);
+        m.st = S(0xebb848, M_GLOW, .3f, .28f);
+        m.bbox({mx - .18f, CURB + 3.85f, mz - .18f}, {nx + .18f, CURB + 4.30f, nz + .18f}, 12);
+        if (fine && r.chance(.55f)) {
+          int si = 3 + r.i(3);
+          board({mx - .35f, CURB + 4.4f, (mz + nz) * .5f - 5.5f}, {0, 0, 11}, {0, 2.6f, 0}, tTahlia[si], .12f);
+          board({nx + .35f, CURB + 4.4f, (mz + nz) * .5f + 5.5f}, {0, 0, -11}, {0, 2.6f, 0}, tTahlia[si], .12f);
+        }
+        datePalm(ax + 3.2f, CURB, az + 3.2f, r.r(8.5f, 12.f), fine);
+        datePalm(bx - 3.2f, CURB, bz - 3.2f, r.r(8.5f, 12.f), fine);
+        if (fine) solidBox({mx, 0, mz}, {nx, CURB + H, nz}, SF_CONCRETE);
+      }
+  }
+  void tahliaNear(int ix, int iz) { tahlia(ix, iz, true); }
+  void tahliaFar(int ix, int iz) { tahlia(ix, iz, false); }
   void waterFar() {
     MB m = mb();
     m.st = S(0x2a4a50, M_RIVER, .05f, 0, .3f);
-    for (float x = -3400; x < 3400; x += 200)
+    for (float x = -3400; x < 4600; x += 200)
       if (x < SHORE_W || x + 200 > SHORE_E)
         for (float z = -3000; z < 3000; z += 200) m.quad({x, WATER_Y, z + 200}, {x + 200, WATER_Y, z + 200}, {x + 200, WATER_Y, z}, {x, WATER_Y, z});
     horizon();
@@ -27730,7 +29150,7 @@ struct Kit {
 // ---- the loaded city ---------------------------------------------------------
 static void paintBikes();
 static void paintPlaces();
-enum TileKind { TK_BLOCK, TK_SHORE, TK_EAST, TK_PARK, TK_EDGE_N, TK_EDGE_S, TK_BRIDGE, TK_JERSEY, TK_WATER };
+enum TileKind { TK_BLOCK, TK_SHORE, TK_EAST, TK_PARK, TK_EDGE_N, TK_EDGE_S, TK_BRIDGE, TK_JERSEY, TK_WATER, TK_CAUSEWAY, TK_TAHLIA };
 struct Tile {
   enum State { EMPTY, QUEUED, BUILT, LIVE };
   int id = 0;
@@ -27791,7 +29211,7 @@ struct Slots {
 
 struct World {
   static constexpr float GC = 8, PAD = 1.3f, NEAR_R = 150, DROP_R = 230, SWAP = .7f;
-  static const int GX = 512, GZ = 340;  // collision cells; NEAR_R: tiles closer than this are built in full, and dropped beyond DROP_R; SWAP: seconds in which
+  static const int GX = 700, GZ = 340;  // collision cells; NEAR_R: tiles closer than this are built in full, and dropped beyond DROP_R; SWAP: seconds in which
                                         // one look melts into the other
   std::vector<Solid> sol;
   std::vector<Rail> rails;
@@ -28017,6 +29437,15 @@ struct World {
     }
     for (int j = 0; j < 20; j++)
       for (int i = 0; i < 4; i++) addTile(TK_JERSEY, i, j, -1960 + 175.f * i, -1960 + 175.f * (i + 1), -1500 + 135.f * j, -1500 + 135.f * (j + 1));
+    // Al-Tahlia Saudi Drift District & Dual East River Causeways
+    const float cmid = (SHORE_E + TAHLIA_X0) * .5f;
+    addTile(TK_CAUSEWAY, 0, 0, SHORE_E, cmid, CAUSE_Z0 - 26, CAUSE_Z0 + 26);
+    addTile(TK_CAUSEWAY, 1, 0, cmid, TAHLIA_X0, CAUSE_Z0 - 26, CAUSE_Z0 + 26);
+    addTile(TK_CAUSEWAY, 2, 0, SHORE_E, cmid, CAUSE_Z1 - 26, CAUSE_Z1 + 26);
+    addTile(TK_CAUSEWAY, 3, 0, cmid, TAHLIA_X0, CAUSE_Z1 - 26, CAUSE_Z1 + 26);
+    const float tw = (TAHLIA_X1 - TAHLIA_X0) / 6.f, td = (TAHLIA_Z1 - TAHLIA_Z0) / 10.f;
+    for (int iz = 0; iz < 10; iz++)
+      for (int ix = 0; ix < 6; ix++) addTile(TK_TAHLIA, ix, iz, TAHLIA_X0 + ix * tw, TAHLIA_X0 + (ix + 1) * tw, TAHLIA_Z0 + iz * td, TAHLIA_Z0 + (iz + 1) * td);
     addTile(TK_WATER, 0, 0, MAP_X0 - 1500, MAP_X1 + 1500, MAP_Z0 - 1500, MAP_Z1 + 1500);
   }
   static void buildNear(const Tile &t, Kit &k) {
@@ -28042,6 +29471,12 @@ struct World {
         break;
       case TK_JERSEY:
         k.jerseyNear(t.x0, t.x1, t.z0, t.z1);
+        break;
+      case TK_CAUSEWAY:
+        k.causewayNear(t.a);
+        break;
+      case TK_TAHLIA:
+        k.tahliaNear(t.a, t.b);
         break;
       default:
         break;
@@ -28072,6 +29507,12 @@ struct World {
         break;
       case TK_JERSEY:
         k.jerseyFar(t.x0, t.x1, t.z0, t.z1);
+        break;
+      case TK_CAUSEWAY:
+        k.causewayFar(t.a);
+        break;
+      case TK_TAHLIA:
+        k.tahliaFar(t.a, t.b);
         break;
       case TK_WATER:
         k.waterFar();
@@ -28234,6 +29675,9 @@ struct World {
   ~World() { shut(); }  // whichever way the program ends
   template <class F>
   static void parallel(int n, F &&f) {
+#ifdef __EMSCRIPTEN__
+    for (int j = 0; j < n; j++) f(j);
+#else
     int k = std::max(1, (int)std::thread::hardware_concurrency());
     std::atomic<int> at{0};
     std::vector<std::thread> v;
@@ -28242,8 +29686,53 @@ struct World {
         for (int j; (j = at++) < n;) f(j);
       });
     for (auto &t : v) t.join();
+#endif
   }
 
+#ifdef __EMSCRIPTEN__
+  void initAtlasOnly() {
+    gMap.build();
+    gAtlas.begin();
+    {
+      Kit k;
+      k.paintProps();
+      k.paintShops();
+      k.paintCity();
+      k.paintWest();
+      k.paintEast();
+      k.paintJersey();
+      k.paintTahlia();
+    }
+    CarSigns::paint();
+    LawSigns::paint();
+    paintBikes();
+    paintPlaces();
+    gAtlas.finish();
+  }
+  void initPropsAndTiles() {
+    cell.resize(GX * GZ);
+    rcell.resize(GX * GZ);
+    for (int i = 0; i < PR_COUNT; i++) {
+      proto[i].protoProp(i);
+      proto[i].edges();
+      if (!proto[i].mesh.i.empty()) propMesh[i].upload(proto[i].mesh);
+      if (!proto[i].glass.i.empty()) propGlass[i].upload(proto[i].glass);
+    }
+    listTiles();
+    workers = 1;
+  }
+  bool initFarBatch(int &cursor, int count) {
+    const int n = (int)tile.size(), end = std::min(n, cursor + count);
+    for (int i = cursor; i < end; i++) {
+      Kit k;
+      buildFar(*tile[i], k);
+      Cooked c = cook(k.mesh, 128);
+      if (!c.i.empty()) tile[i]->far.commit(c);
+    }
+    cursor = end;
+    return cursor >= n;
+  }
+#endif
   void init(const std::function<void(float)> &show) {  // show: told now and then how far it has come
     gMap.build();
     gAtlas.begin();
@@ -28255,6 +29744,7 @@ struct World {
       k.paintWest();
       k.paintEast();
       k.paintJersey();
+      k.paintTahlia();
     }
     CarSigns::paint();
     LawSigns::paint();
@@ -28283,11 +29773,42 @@ struct World {
         if (!far[i].i.empty()) tile[a + i]->far.commit(far[i]);
       show(.56f + .16f * std::min(n, a + PART) / n);
     }
+#ifdef __EMSCRIPTEN__
+    workers = 1;
+#else
     workers = std::max(2, std::min(6, (int)std::thread::hardware_concurrency() - 3));
     for (int i = 0; i < workers; i++) pool.emplace_back([this] { run(); });
+#endif
   }
   // Keeps the right tiles loaded around p; v lets it look ahead. Call once per frame. With block set it finishes everything in range before returning.
   void stream(vec3 p, vec3 v, bool block = false) {
+#ifdef __EMSCRIPTEN__
+    std::vector<Tile *> want;
+    vec3 q = p + v * 1.6f;
+    for (auto &t : tile) {
+      if (t->kind == TK_WATER) continue;
+      t->d = std::min(t->dist(p), t->dist(q));
+      int s = t->state;
+      if (s == Tile::LIVE) {
+        const bool out = t->d > DROP_R && !hold;
+        if (out != t->going) {
+          t->going = out;
+          t->swap = gTime - std::max(0.f, SWAP - (gTime - t->swap));
+        }
+        if (out && (block || gTime - t->swap >= SWAP)) drop(*t);
+      }
+      if (s == Tile::EMPTY && t->d < NEAR_R) want.push_back(t.get());
+    }
+    std::sort(want.begin(), want.end(), [](Tile *a, Tile *b) { return a->d < b->d; });
+    int built = 0;
+    for (Tile *t : want) {
+      if (!block && built >= 1 && t->d >= 1.f) break;
+      prepare(*t);
+      commit(*t);
+      if (!block) t->swap = gTime;
+      built++;
+    }
+#else
     for (;;) {
       std::vector<Tile *> want;
       int busy = 0;
@@ -28337,6 +29858,7 @@ struct World {
       if (!gap) return;
       std::this_thread::sleep_for(std::chrono::milliseconds(1));  // the ground under the player must exist before the next step
     }
+#endif
   }
   // Hands this frame's static geometry and props to the renderer.
   void draw(vec3 eye, vec3 fwd) {
@@ -35106,7 +36628,8 @@ static void mixSnap(Snap &o, const Snap &a, const Snap &b, float t) {
 }
 
 // The player, as every other system sees them. p, v and yaw are right in every mode.
-enum Weapon { WP_FISTS, WP_BAT, WP_PISTOL, WP_SMG, WP_N };
+enum Weapon { WP_FISTS, WP_BAT, WP_PISTOL, WP_SMG, WP_SHOTGUN, WP_RPG, WP_GRAV, WP_GRENADE, WP_N };
+static const char *WP_SHORT[WP_N] = {"FIST", "BAT", "9MM", "SMG", "SHOT", "RPG", "PULSE", "FRAG"};
 struct Hero {
   PMode mode = PM_BOARD;
   vec3 p{-33, 0, -1}, v;
@@ -35115,11 +36638,27 @@ struct Hero {
   float hp = 1, armor = 0, stamina = 1;
   long cash = 40;
   float heat = 0;
-  int weapon = WP_FISTS, ammo[WP_N] = {};
-  bool has[WP_N] = {true, false, false, false};
+  int weapon = WP_FISTS, ammo[WP_N] = {0, 1, 48, 120, 32, 12, 99, 16};
+  bool has[WP_N] = {true, true, true, true, true, true, true, true};
   bool dead = false, busted = false;
   float deadT = 0, aim = 0;
   vec3 look{1, 0, 0};  // heat: 0..5 stars; look: where the camera points
+  void ensureArsenal() {
+    static const int initAmmo[WP_N] = {0, 1, 48, 120, 32, 12, 99, 16};
+    for (int i = 0; i < WP_N; i++) {
+      if (!has[i]) {
+        has[i] = true;
+        ammo[i] = std::max(ammo[i], initAmmo[i]);
+      }
+    }
+  }
+  void refillArsenal() {
+    static const int maxAmmo[WP_N] = {0, 1, 96, 240, 48, 20, 99, 24};
+    for (int i = 0; i < WP_N; i++) {
+      has[i] = true;
+      ammo[i] = std::max(ammo[i], maxAmmo[i]);
+    }
+  }
   int stars() const { return (int)ceilf(heat - .01f); }
   bool riding() const { return mode == PM_CAR || mode == PM_BIKE; }
   void hurt(float a) {
@@ -35136,6 +36675,37 @@ struct Hero {
   }
 };
 static Hero hero;
+
+// Shared live sandbox state for Nitrous Boost, Hajwala Drift combos, Saher Speed Traps, Golden Crates, Slow-Mo & Daily stats.
+struct SandboxState {
+  float nitro = 1.f;
+  bool nitroOn = false;
+  bool slowMo = false;
+  float focus = 1.f;
+  // Active drift state
+  float driftPts = 0, driftHold = 0, driftTime = 0, driftSpin = 0;
+  int driftMult = 1, driftSide = 0;
+  float nearMissCd = 0;
+  // Live visual banners & flashes
+  float saherFlash = 0;
+  float bannerT = 0;
+  std::string bannerTitle, bannerSub;
+  unsigned bannerCol = 0xfbb51c;
+  // Daily session & career telemetry (polled by Daily Challenges UI)
+  long totalDriftPts = 0, bestCombo = 0;
+  float driftMeters = 0, topKmh = 0, airMeters = 0;
+  int blasts = 0, cratesFound = 0, saherHits = 0;
+  bool fleetSpawned = false;
+  float crateCd[12] = {};
+  float trapCd[4] = {};
+  void announce(const std::string &t, const std::string &s, unsigned col = 0xfbb51c, float dur = 2.6f) {
+    bannerTitle = t;
+    bannerSub = s;
+    bannerCol = col;
+    bannerT = dur;
+  }
+};
+static SandboxState gSand;
 // ---- particles, tyre marks and everything else that glows, smokes or splashes ----
 struct Particle {
   vec3 p, v;
@@ -42209,15 +43779,21 @@ struct Radio {
   }
   void start(double t0) {
     boot = t0;
+#ifdef __EMSCRIPTEN__
+    live = false;
+#else
     live = true;
     th = std::thread([this] {
       while (!quit)
         if (!pump()) std::this_thread::sleep_for(std::chrono::milliseconds((want & 255) == ST_OFF ? 30 : 8));
     });
+#endif
   }
   void stop() {
     quit = true;
+#ifndef __EMSCRIPTEN__
     if (th.joinable()) th.join();
+#endif
   }
   // Listener side, audio thread only.
   int pos = 0;
@@ -42241,9 +43817,15 @@ struct Radio {
     }
   }
   void read(float *l, float *r, int n, float step) {
-    if (!live)
+    if (!live) {
+#ifdef __EMSCRIPTEN__
+      while ((head.load(std::memory_order_relaxed) - tail.load(std::memory_order_relaxed)) < 6 && pump()) {
+      }
+#else
       while (pump()) {
       }
+#endif
+    }
     for (int i = 0; i < n; i++) {
       fr += step;
       while (fr >= 1) {
@@ -43272,6 +44854,9 @@ struct Audio : Mixer {
     begun = true;
     born = std::chrono::steady_clock::now();
     left = SX_N + 3;
+#ifdef __EMSCRIPTEN__
+    job = 0;
+#else
     int n = std::max(3, std::min(8, (int)std::thread::hardware_concurrency() - 2));
     for (int i = 0; i < n; i++)
       crew.emplace_back([this] {
@@ -43280,7 +44865,24 @@ struct Audio : Mixer {
           if (--left == 0) genMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - born).count();
         }
       });
+#endif
   }
+#ifdef __EMSCRIPTEN__
+  void pumpPrep(double budgetMs = 5.0) {
+    if (!begun || settled()) return;
+    double t0 = emscripten_get_now();
+    while (true) {
+      int k = job++;
+      if (k >= SX_N + 3) break;
+      make(k);
+      if (--left == 0) {
+        genMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - born).count();
+        break;
+      }
+      if (emscripten_get_now() - t0 >= budgetMs) break;
+    }
+  }
+#endif
   void make(int k) {
     if (k == 0) {
       Tape t;
@@ -43353,9 +44955,12 @@ struct Audio : Mixer {
     crew.clear();
   }
   void render(float *L, float *Rr, int n) {
+#ifndef __EMSCRIPTEN__
     while (!unit && !settled()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#endif
     Mixer::render(L, Rr, n);
   }  // offline: waits for the sounds to be made
+#ifndef __EMSCRIPTEN__
   static OSStatus cb(void *self, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32 n, AudioBufferList *io) {
     if (io->mNumberBuffers < 2) {
       for (UInt32 i = 0; i < io->mNumberBuffers; i++) memset(io->mBuffers[i].mData, 0, io->mBuffers[i].mDataByteSize);
@@ -43373,9 +44978,11 @@ struct Audio : Mixer {
     return !AudioUnitSetProperty(u, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &rc, sizeof rc) &&
            !AudioUnitSetProperty(u, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &f, sizeof f);
   }
+#endif
   void start() {
     prepare();
     radio.start((double)(time(nullptr) % 90000));
+#ifndef __EMSCRIPTEN__
     AudioComponentDescription d = {kAudioUnitType_Output, kAudioUnitSubType_DefaultOutput, kAudioUnitManufacturer_Apple, 0, 0};
     AudioComponent c = AudioComponentFindNext(nullptr, &d);
     if (!c || AudioComponentInstanceNew(c, &unit)) {
@@ -43386,14 +44993,17 @@ struct Audio : Mixer {
       AudioComponentInstanceDispose(unit);
       unit = nullptr;
     }
+#endif
   }
   void stop() {
+#ifndef __EMSCRIPTEN__
     if (unit) {
       AudioOutputUnitStop(unit);
       AudioUnitUninitialize(unit);
       AudioComponentInstanceDispose(unit);
       unit = nullptr;
     }
+#endif
     job = SX_N + 3;
     join();
     radio.stop();
@@ -44025,8 +45635,8 @@ struct Ears {
     o.street = street;
     if (tick % 5 == 1) survey(p);
     const int ds = districtAt(s.pos);
-    static const float CORE[] = {.80f, 1.0f, .90f, .95f, .82f, .75f, .72f, .55f, .30f, .32f, .45f, .35f},
-                       FOLK[] = {.04f, .22f, .10f, .11f, .07f, .04f, .04f, .02f, .02f, 0, 0, 0};
+    static const float CORE[] = {.80f, 1.0f, .90f, .95f, .82f, .75f, .72f, .55f, .30f, .32f, .45f, .35f, .72f, .48f},
+                       FOLK[] = {.04f, .22f, .10f, .11f, .07f, .04f, .04f, .02f, .02f, 0, 0, 0, .05f, 0};
     const float h = gEnv.hour, night = gEnv.night(), day = 1 - night, late = h > 12 ? 0 : smooth(.2f, 2.2f, h) * smooth(6.5f, 5, h);
     int moving = 0;
     for (const Track &t : tr) moving += t.seen && t.sp > 1.5f && t.d < 130;
@@ -44037,7 +45647,7 @@ struct Ears {
     o.crowd = (o.crowd + FOLK[ds] * (1 - .30f * night) * (1 - .8f * late) * (1 - .8f * gEnv.rain)) * cold;
     const float north = smooth(PARK_Z1 + 30, PARK_Z1 - 60, p.z) * smooth(PARK_X0 - 30, PARK_X0 + 40, p.x) * smooth(PARK_X1 + 30, PARK_X1 - 40, p.x),
                 jersey = ds == DS_JERSEY ? smooth(NJ_SHORE, NJ_TOP - 80, p.x) : 0,
-                dw = std::min(std::min(fabsf(p.x - SHORE_W), fabsf(p.x - SHORE_E)), fabsf(p.x - NJ_SHORE)), over = inRiver(p.x) ? 1.f : 0.f,
+                dw = std::min(std::min(fabsf(p.x - SHORE_W), fabsf(p.x - SHORE_E)), fabsf(p.x - NJ_SHORE)), over = inRiver(p.x, p.z) ? 1.f : 0.f,
                 shore = std::max(over, smooth(170, 15, dw));
     const bool bridge = onBridge(p);
     const float dry = 1 - gEnv.rain, dawn = 1 + .8f * smooth(4.5f, 5.8f, h) * smooth(9.5f, 7, h);
@@ -45441,6 +47051,8 @@ static void driveCar(Shell &b, float dt) {
       }
       if (debris.r.chance((soft ? .06f * sat(a / 12) + mk * .2f : mk * mk * .34f)) && len(gp - hero.p) < 90)
         fx.tyre(gp, c.v * .25f + u * (vx - c.wv[w] * s.wheelR) * .12f, soft ? sat(a / 14) : mk, sf);
+      if (c.driver == DR_PLAYER && !front && fabsf(beta) > .30f && V > 10.f && debris.r.chance(.55f))
+        fx.smoke(gp + vec3{0, .15f, 0}, c.v * .14f + vec3{0, 1.3f, 0}, .72f + .35f * sat(fabsf(beta)), .08f, .95f);
     } else
       c.marking &= ~(1 << w);
   }
@@ -45460,15 +47072,18 @@ static void driveCar(Shell &b, float dt) {
   }
   auto yaw = [&](float r) { c.w -= b.Y * r; };
   float turn = -dot(c.w, b.Y);
-  if (down >= 2) {  // the arcade part: the handbrake throws the tail round, and slides catch themselves unless the player keeps asking for them
-    if (c.in.hand && V > 4 && turn * c.in.steer < 1.7f) yaw(c.in.steer * 4.2f * f.hand * sat(V / 9) * dt);
+  if (down >= 2) {  // the arcade part: the handbrake throws the tail round, and Hajwala drift slides stay controllable at wide Saudi angles
+    const bool hajwala = c.driver == DR_PLAYER && s.cls == VC_CAR && V > 8.f && fabsf(beta) > .20f && fabsf(beta) < 1.42f;
+    if (c.in.hand && V > 4 && turn * c.in.steer < 2.1f) yaw(c.in.steer * (c.driver == DR_PLAYER ? 4.9f : 4.2f) * f.hand * sat(V / 9) * dt);
     if (!c.in.hand && V > 4) {
       const bool past = fabsf(beta) > 1.62f;
       const float al = past ? beta - sgn(beta) * PI : beta;  // past broadside he swings on round, tail first, instead of back
-      yaw(clampf(al, -.8f, .8f) * 4.2f * sat(V / 12) * dt);
-      if (!past && turn * beta < 0) yaw(-turn * std::min(1.f, sat((fabsf(beta) - .38f) * 3) * 11 * dt));
+      float restore = hajwala && c.in.thr > .1f ? .44f : 1.f;
+      yaw(clampf(al, -.8f, .8f) * 4.2f * restore * sat(V / 12) * dt);
+      if (!past && turn * beta < 0) yaw(-turn * std::min(1.f, sat((fabsf(beta) - .38f) * 3) * (hajwala ? 6.5f : 11.f) * dt));
+      if (hajwala && fabsf(c.in.steer) > .15f) yaw(c.in.steer * 1.65f * sat(V / 16) * dt);
     }
-    float mx = CAR_G * s.grip * 1.3f / std::max(a, 5.f) + (c.in.hand ? 1.3f : .15f);
+    float mx = CAR_G * s.grip * 1.3f / std::max(a, 5.f) + (c.in.hand ? 1.55f : hajwala ? .65f : .15f);
     if (fabsf(turn) > mx) yaw(-sgn(turn) * std::min(fabsf(turn) - mx, 1.f) * 7 * dt);
     if (fabsf(c.in.steer) < .05f) yaw(-turn * std::min(1.f, .9f + a * .03f) * dt);
   } else if (!down) {
@@ -45591,7 +47206,7 @@ static void scatter(Vehicle &c, vec3 at, vec3 v, float bang) {
   fx.burst(at, v + vec3{0, 1.2f, 0}, 5 + (int)(24 * k), 2 + 3 * k, {.05f, .05f, .055f}, 1, .017f, Fx::DROP, 9.8f, 1.3f);
   if (bang > 9)
     fx.burst(at, v + vec3{0, 2.2f + 2 * k, 0}, 2 + (int)(9 * k), 2 + 3 * k, k > .7f ? c.col * .6f : vec3{.06f, .06f, .065f}, 1, .034f, Fx::DROP, 9.8f, 1.5f);
-  if (const float g = W.ground(at.x, at.z, at.y + .3f).y; at.y - g < 1.6f && !inRiver(at.x))
+  if (const float g = W.ground(at.x, at.z, at.y + .3f).y; at.y - g < 1.6f && !inRiver(at.x, at.z))
     fx.litter({at.x + c.v.x * .06f, g, at.z + c.v.z * .06f}, .6f + 1.1f * k, .30f + .60f * k, c.col);
 }
 // A moment after a hard hit it shows what else has gone: the radiator, the horn.
@@ -49400,7 +51015,7 @@ struct WalkNet {
   std::vector<Node> node;
   std::vector<Link> link;
   static constexpr float CELL = 40;
-  static const int CX = 100, CZ = 66;
+  static const int CX = 140, CZ = 66;
   std::vector<std::vector<int>> cell;
   struct Corner {
     int n;
@@ -55497,6 +57112,19 @@ struct Player {
   vec3 aimDir{1, 0, 0}, aimAt, camEye;
   bool aiming = false, lookBack = false;
   GpuMesh gun[WP_N];
+  struct Proj {
+    bool on = false;
+    int kind = 0;  // 0: RPG rocket, 1: bouncing frag grenade
+    vec3 p, v;
+    float life = 0, fuse = 0, spin = 0;
+  };
+  struct Wave {
+    vec3 p, col;
+    float t = 0, dur = .45f, r0 = .6f, r1 = 13.f;
+  };
+  Proj proj[24];
+  std::vector<Wave> waves;
+  float gravRegen = 0;
   float turn = 0,
         mouseT = 0;  // aimAt: the point being aimed at; camEye: written by the camera; turn: aiming with the keys alone, left and right turn the camera
 
@@ -56325,6 +57953,10 @@ struct Player {
     return n.p + vec3{0, n.rag >= 0 ? .25f : 1.15f, 0};
   }
   bool gunOut() const { return hero.weapon >= WP_PISTOL; }
+  bool twoHand(int w = -1) const {
+    if (w < 0) w = hero.weapon;
+    return w == WP_SMG || w == WP_SHOTGUN || w == WP_RPG || w == WP_GRAV;
+  }
   // The person or vehicle nearest to a direction, preferring people. Returns false when there is nobody.
   bool pick(vec3 o, vec3 d, float range, float cone, int &npc, int &car) const {
     float best = 1e9f;
@@ -56360,14 +57992,23 @@ struct Player {
   }
   vec3 muzzle() const {
     vec3 h = sk.j[J_HAR];
-    return h + aimDir * (hero.weapon == WP_SMG ? .46f : .24f) + vec3{0, .08f, 0};
+    float dist = hero.weapon == WP_RPG ? .66f : twoHand() ? .48f : .24f;
+    return h + aimDir * dist + vec3{0, .08f, 0};
   }
   void arms(const Input &in, float dt) {
+    static const int wkey[WP_N] = {K_1, K_2, K_3, K_4, K_5, K_6, K_7, K_8};
     for (int k = 0; k < WP_N; k++)
-      if (in.hit[K_1 + k] && hero.has[k] && hero.weapon != k) {
+      if (in.hit[wkey[k]] && hero.has[k] && hero.weapon != k) {
         hero.weapon = k;
         snd.play(k >= WP_PISTOL ? SX_RELOAD : SX_CATCH, .5f);
       }
+    if (hero.has[WP_GRAV] && hero.ammo[WP_GRAV] < 99) {
+      gravRegen += dt;
+      if (gravRegen >= .65f) {
+        gravRegen = 0;
+        hero.ammo[WP_GRAV]++;
+      }
+    }
     fireT -= dt;
     holdT = std::max(0.f, holdT - dt);
     flashT = std::max(0.f, flashT - dt);
@@ -56513,15 +58154,255 @@ struct Player {
       gEvents.push(EV_PUNCH, o, .5f, -1, 0);
     }
   }
+  void radialBlast(vec3 at, float radius, float power, bool lethal) {
+    if (lethal) {
+      fx.explode(at, clampf(power * .9f, .8f, 1.8f));
+      noiseAt(SX_BOOM, at, 1.f, r.r(.88f, 1.08f));
+      gEvents.push(EV_EXPLODE, at, power * 8.f, -1, 0);
+      waves.push_back({at + vec3{0, .4f, 0}, {1.0f, .55f, .18f}, 0, .52f, 1.0f, radius * 1.15f});
+    } else {
+      fx.burst(at, {0, 3, 0}, 28, 12, {.35f, .92f, 1.0f}, .95f, .12f, Fx::SPARK, 2.f, .65f);
+      noiseAt(SX_BOOM, at, .8f, 1.45f);
+      waves.push_back({at + vec3{0, .5f, 0}, {.32f, .92f, 1.0f}, 0, .42f, .8f, radius * 1.1f});
+    }
+    gSand.blasts++;
+    float distMe = len(at - hero.p);
+    shake = std::max(shake, sat(1.f - distMe / (radius * 3.5f)) * .55f);
+    // Launch & damage cars and bikes
+    for (auto &c : cars.v) {
+      if (!c.on) continue;
+      vec3 d = c.p + vec3{0, c.s().cy, 0} - at;
+      float l = len(d);
+      if (l > radius || l < .01f) continue;
+      float f = (1.f - l / radius) * power;
+      vec3 dir = d / l;
+      if (c.mode == VM_PARKED || c.mode == VM_RAIL) {
+        c.mode = VM_SIM;
+        c.lane = -1;
+      }
+      float inv = 1500.f / std::max(550.f, c.s().mass);
+      c.v += (dir * (14.f * f) + vec3{0, (8.5f + 5.f * f) * f, 0}) * inv;
+      c.w += vec3{r.r(-4, 4), r.r(-3, 3), r.r(-4, 4)} * (f * inv);
+      if (lethal) {
+        cars.hurt(c.id, at + dir * std::min(l, 1.5f), dir, f * .95f, 0);
+        if (f > .75f && !c.wrecked && c.health < .25f) c.fireT = std::max(c.fireT, 4.2f);
+      }
+    }
+    // Launch NPCs into ragdoll flight
+    for (int i = 0; i < NPC_ALL; i++) {
+      if (!life.npc[i].on) continue;
+      vec3 d = life.npc[i].p + vec3{0, 1.0f, 0} - at;
+      float l = len(d);
+      if (l > radius) continue;
+      float f = (1.f - l / radius) * power;
+      vec3 dir = l > .05f ? d / l : vec3{0, 1, 0};
+      life.hit(i, at, dir * (13.f * f) + vec3{0, 6.5f * f, 0}, lethal ? f * 1.4f : .15f);
+      if (lethal) gEvents.push(EV_PED_HIT, life.npc[i].p, 10, i, 0);
+    }
+    // Shatter nearby props
+    for (size_t i = 0; i < W.props.size(); i++) {
+      if (!W.props[i].broken && len(W.props[i].p - at) < radius * .72f) W.breakProp((int)i);
+    }
+    // Gentle self-knockback only if very close to lethal blast
+    if (lethal && distMe < radius * .45f && hero.mode == PM_FOOT) {
+      hero.hurt(.12f * (1.f - distMe / (radius * .45f)));
+    }
+  }
+  void spawnProj(int kind, vec3 o, vec3 v, float fuse) {
+    for (auto &q : proj)
+      if (!q.on) {
+        q = {true, kind, o, v, 0, fuse, 0};
+        return;
+      }
+    proj[0] = {true, kind, o, v, 0, fuse, 0};
+  }
+  void stepProj(float dt) {
+    for (auto &q : proj) {
+      if (!q.on) continue;
+      q.life += dt;
+      q.spin += dt * 11.f;
+      if (q.kind == 0) {
+        // RPG rocket: fast straight flight with glowing plume + smoke trail
+        vec3 step = q.v * dt;
+        float L = len(step);
+        vec3 d = L > 1e-4f ? step / L : vec3{1, 0, 0};
+        int car = -1;
+        float t = W.sight(q.p, d, L + .25f, true);
+        t = std::min(t, carsRay(q.p, d, t, &car));
+        for (int i = 0; i < NPC_ALL; i++)
+          if (life.npc[i].on && len(life.npc[i].p + vec3{0, 1, 0} - q.p) < 1.1f) t = 0;
+        if (t <= L + .2f || q.life > q.fuse) {
+          vec3 hitP = q.p + d * std::min(t, L);
+          q.on = false;
+          radialBlast(hitP, 12.5f, 1.45f, true);
+          continue;
+        }
+        q.p += step;
+        fx.fire(q.p - d * .35f, -d * 5.f + r.dir() * 1.2f, .42f, .16f);
+        if (r.chance(.65f)) fx.smoke(q.p - d * .45f, -d * 1.8f + vec3{0, .8f, 0}, .55f, .12f, .85f);
+      } else {
+        // Bouncing frag grenade with gravity + wall/car/ground ricochet
+        q.v.y -= 17.5f * dt;
+        vec3 next = q.p + q.v * dt;
+        float g = W.ground(next.x, next.z, q.p.y + .4f).y;
+        if (next.y < g + .12f) {
+          next.y = g + .12f;
+          if (fabsf(q.v.y) > 2.2f) noiseAt(SX_RICO, next, .35f, r.r(1.1f, 1.4f));
+          q.v.y = -q.v.y * .48f;
+          q.v.x *= .74f;
+          q.v.z *= .74f;
+        }
+        vec3 nOut;
+        if (W.collide(next, .18f, .1f, .3f, nOut)) {
+          float vn = dot(q.v, nOut);
+          if (vn < 0) q.v -= nOut * (1.65f * vn);
+          noiseAt(SX_RICO, next, .3f, 1.3f);
+        }
+        int car = -1;
+        vec3 d = next - q.p;
+        float L = len(d);
+        if (L > 1e-4f && carsRay(q.p, d / L, L + .18f, &car) <= L + .15f && car >= 0) {
+          q.v = q.v * -.35f + vec3{0, 2.2f, 0};
+          q.fuse = std::min(q.fuse, q.life + .32f);
+          noiseAt(SX_THUD, next, .5f, 1.4f);
+        }
+        q.p = next;
+        if (r.chance(.45f)) fx.sparks(q.p + vec3{0, .1f, 0}, vec3{0, 2.2f, 0} + r.dir() * 1.5f, 2);
+        if (q.life >= q.fuse) {
+          vec3 hitP = q.p;
+          q.on = false;
+          radialBlast(hitP, 11.0f, 1.25f, true);
+        }
+      }
+    }
+    for (size_t i = 0; i < waves.size();) {
+      waves[i].t += dt;
+      if (waves[i].t >= waves[i].dur) {
+        waves[i] = waves.back();
+        waves.pop_back();
+      } else
+        i++;
+    }
+  }
+  void drawProj(MB &b) const {
+    for (const auto &q : proj) {
+      if (!q.on) continue;
+      if (q.kind == 0) {
+        vec3 d = norm(len(q.v) > .1f ? q.v : vec3{1, 0, 0});
+        b.st = S(0x3a4a2e, M_METAL, .45f);
+        b.cyl(q.p - d * .32f, q.p + d * .26f, .055f, .07f, 8);
+        b.st = S(0xffaa38, M_GLOW, .2f, 1);
+        b.ball(q.p - d * .36f, {.14f, .14f, .14f}, 6, 5);
+        R.light(q.p - d * .25f, vec3{1.0f, .62f, .22f} * 5.f, 14.f);
+      } else {
+        b.st = S(0x3a4834, M_METAL, .5f);
+        b.ball(q.p, {.095f, .115f, .095f}, 7, 5);
+        if (fmodf(q.life, .22f) < .11f) {
+          b.st = S(0xff3c20, M_GLOW, .2f, 1);
+          b.ball(q.p + vec3{0, .11f, 0}, {.055f, .055f, .055f}, 5, 4);
+          R.light(q.p, vec3{1.f, .25f, .12f} * 3.f, 5.f);
+        }
+      }
+    }
+    for (const auto &w : waves) {
+      float u = sat(w.t / w.dur), rad = lerp(w.r0, w.r1, 1.f - (1.f - u) * (1.f - u));
+      float h = lerp(.85f, .08f, u);
+      b.st = S(w.col * (1.2f * (1.f - u)), M_GLOW, .2f, 1);
+      const int N = 16;
+      for (int i = 0; i < N; i++) {
+        float a0 = TAU * i / N, a1 = TAU * (i + 1) / N;
+        vec3 p0 = w.p + vec3{cosf(a0) * rad, 0, sinf(a0) * rad}, p1 = w.p + vec3{cosf(a1) * rad, 0, sinf(a1) * rad};
+        b.quad(p0, p1, p1 + vec3{0, h, 0}, p0 + vec3{0, h, 0});
+      }
+      R.light(w.p + vec3{0, 1.5f, 0}, w.col * (6.f * (1.f - u)), rad * 1.4f);
+    }
+  }
   void shoot() {
-    bool smg = hero.weapon == WP_SMG;
-    hero.ammo[hero.weapon]--;
-    fireT = smg ? .085f : .20f;
-    holdT = 1.1f;
+    int w = hero.weapon;
+    bool smg = w == WP_SMG;
+    hero.ammo[w]--;
+    holdT = 1.15f;
     kick = 1;
-    flashT = .045f;
+    flashT = .05f;
     vec3 m = muzzle(), d = norm(aimAt - m);
     if (dot(d, aimDir) < .5f) d = aimDir;
+    if (w == WP_SHOTGUN) {
+      fireT = .56f;
+      snd.play(SX_SHOT, 1.f, 0, r.r(.72f, .82f));
+      snd.play(SX_BOOM, .42f, 0, 1.35f);
+      fx.flash(m, d);
+      fx.burst(m + d * .2f, d * 9.f, 12, 4.f, {1.f, .78f, .35f}, .9f, .06f, Fx::SPARK, 3.f, .25f);
+      gEvents.push(EV_SHOT, m, 1.6f, -1, 0);
+      shake = std::max(shake, .22f);
+      for (int p = 0; p < 8; p++) {
+        vec3 pd = norm(d + r.dir() * .072f);
+        bullet(m, pd, 48, .28f, 0, -1);
+      }
+      return;
+    }
+    if (w == WP_RPG) {
+      fireT = 1.05f;
+      snd.play(SX_BOOM, .85f, 0, 1.25f);
+      fx.flash(m, d);
+      fx.smoke(m - d * .5f, -d * 5.f + vec3{0, 1.f, 0}, .9f, .2f, 1.1f);
+      gEvents.push(EV_SHOT, m, 2.5f, -1, 0);
+      shake = std::max(shake, .32f);
+      spawnProj(0, m + d * .45f, d * 42.f, 3.6f);
+      return;
+    }
+    if (w == WP_GRAV) {
+      fireT = .44f;
+      snd.play(SX_BOOM, .75f, 0, 1.65f);
+      fx.burst(m, d * 22.f, 24, 6.f, {.30f, .92f, 1.f}, .95f, .10f, Fx::SPARK, 0.f, .4f);
+      shake = std::max(shake, .18f);
+      waves.push_back({m + d * 2.4f, {.30f, .92f, 1.f}, 0, .38f, .5f, 8.5f});
+      // Shockwave impulse cone flinging cars, bikes, NPCs and props sky-high!
+      bool hitAny = false;
+      for (auto &c : cars.v) {
+        if (!c.on || c.id == hero.veh) continue;
+        vec3 to = c.p + vec3{0, c.s().cy, 0} - m;
+        float L = len(to);
+        if (L > 26.f || L < .5f || dot(to / L, d) < .62f) continue;
+        float f = 1.15f - .55f * (L / 26.f);
+        if (c.mode == VM_PARKED || c.mode == VM_RAIL) {
+          c.mode = VM_SIM;
+          c.lane = -1;
+        }
+        float inv = 1550.f / std::max(600.f, c.s().mass);
+        c.v += (d * (22.f * f) + vec3{0, 12.5f * f, 0}) * inv;
+        c.w += vec3{r.r(-5, 5), r.r(-4, 4), r.r(-5, 5)} * (f * inv);
+        fx.sparks(c.p + vec3{0, .8f, 0}, d * 8.f, 12);
+        hitAny = true;
+      }
+      for (int i = 0; i < NPC_ALL; i++) {
+        if (!life.npc[i].on) continue;
+        vec3 to = life.npc[i].p + vec3{0, 1.f, 0} - m;
+        float L = len(to);
+        if (L > 22.f || L < .3f || dot(to / L, d) < .62f) continue;
+        float f = 1.f - .45f * (L / 22.f);
+        life.hit(i, m, d * (18.f * f) + vec3{0, 9.5f * f, 0}, .18f);
+        hitAny = true;
+      }
+      for (size_t i = 0; i < W.props.size(); i++) {
+        if (W.props[i].broken) continue;
+        vec3 to = W.props[i].p - m;
+        float L = len(to);
+        if (L < 20.f && L > .2f && dot(to / L, d) > .68f) {
+          W.breakProp((int)i);
+          hitAny = true;
+        }
+      }
+      if (hitAny) gSand.blasts++;
+      return;
+    }
+    if (w == WP_GRENADE) {
+      fireT = .68f;
+      flashT = 0;
+      snd.play(SX_SWING, .7f, 0, .95f);
+      spawnProj(1, m + d * .25f + vec3{0, .2f, 0}, d * 21.f + vec3{0, 6.2f, 0} + hv * .45f, 1.65f);
+      return;
+    }
+    fireT = smg ? .085f : .20f;
     float sp = (smg ? .022f : .007f) * (len(hv) > 1 ? 1.8f : 1);
     d = norm(d + r.dir() * sp);
     snd.play(smg ? SX_SMG : SX_SHOT, .8f, 0, r.r(.96f, 1.04f));
@@ -57130,6 +59011,25 @@ struct Player {
       c.v = c.w = {0, 0, 0};
     }
     c.in = two ? bikeCtl(in, c) : k;
+    // Recharging Nitrous Boost (SHIFT / mobile NITRO) on cars & motorbikes
+    const bool wantNitro = in.down[K_MANUAL] && wire <= 0 && !hero.dead && (!two || c.s().cls == VC_MOTO);
+    if (wantNitro && gSand.nitro > .03f) {
+      gSand.nitroOn = true;
+      gSand.nitro = std::max(0.f, gSand.nitro - dt * .30f);
+      float sp = len(flat(c.v));
+      if (sp < 75.f && !air) {
+        vec3 fw = norm(flat(c.fwd()) + vec3{1e-4f, 0, 0});
+        c.v += fw * (23.f * dt * sat((78.f - sp) / 14.f));
+      }
+      shake = std::max(shake, .026f);
+      for (float sideX : two ? std::initializer_list<float>{0.f} : std::initializer_list<float>{-.48f, .48f}) {
+        vec3 tail = c.at({-c.s().half.x - .15f, .34f, sideX});
+        if (r.chance(.65f)) fx.burst(tail, -c.fwd() * 14.f + c.v * .3f, 2, 1.8f, {.35f, .88f, 1.f}, .95f, .14f, Fx::FLAME, 0, .18f);
+        if (r.chance(.35f)) fx.fire(tail, -c.fwd() * 11.f, .34f, .14f);
+      }
+    } else {
+      gSand.nitroOn = false;
+    }
     hero.p = two ? bikePos(c) : c.p;
     hero.v = c.v;
     hero.yaw = two ? bikeHeading(c) : c.yaw();
@@ -57246,6 +59146,7 @@ struct Player {
     hero.stamina = 1;
     hero.cash -= std::min(hero.cash / 2, std::max(100L, std::min(500L, hero.cash / 10)));
     for (int i = 1; i < WP_N; i++) {
+      if (i == WP_GRAV) continue;
       hero.has[i] = false;
       hero.ammo[i] = 0;
     }
@@ -57389,6 +59290,7 @@ struct Player {
   void step(const Input &in, float dt) {
     clock += dt;
     sinceMode += dt;
+    stepProj(dt);
     shake = damp(shake, 0, 5, dt);
     ignoreT = std::max(0.f, ignoreT - dt);
     visY = damp(visY, 0, 15, dt);
@@ -57515,7 +59417,7 @@ struct Player {
         k.v[q ? KP_RX : KP_LX] += .14f * fl * sinf(a);
       }
       BodyIn o = poseBody(b, hero.yaw, k, look, grip);
-      if (aimW > .02f) aimPose(o, aimDir, hero.weapon == WP_SMG, aimW, kick);
+      if (aimW > .02f) aimPose(o, aimDir, twoHand(), aimW, kick);
       return o;
     }
     if (idleClip >= 0 && act == A_MOVE) return poseBody(b, hero.yaw, keyAt(idler(), actT), look, grip);
@@ -57542,8 +59444,8 @@ struct Player {
     }
     if (grip > 0 && aimW < .5f)
       for (int q = 0; q < 2; q++)
-        if (q || hero.weapon == WP_SMG) {
-          if (hero.weapon == WP_SMG) {
+        if (q || twoHand()) {
+          if (twoHand()) {
             vec3 rt = cross(F, U), g = o.pelvis + F * .24f + U * .16f + rt * .08f;
             reachTo(o, q, q ? g : g + F * .16f - rt * .16f + U * .05f, -U + (q ? rt : -rt), 1, q ? rt * -.112f : U * .11f);
           } else if (len(o.pmR) < .1f)
@@ -57551,7 +59453,7 @@ struct Player {
         }
     if (aimW > .02f) {
       if (gunOut())
-        aimPose(o, aimDir, hero.weapon == WP_SMG, aimW, kick);
+        aimPose(o, aimDir, twoHand(), aimW, kick);
       else {
         PoseKey g = keyAt(CL_JAB, 0);
         BodyIn e = poseBody(b, hero.yaw, g, look, 1);
@@ -57608,7 +59510,7 @@ struct Player {
   }
   void pose(float dt) {
     const bool busy =
-        hero.mode != PM_FOOT || act == A_CLIMB || act == A_FENCE || act == A_ROLL || act == A_HIT || hero.weapon == WP_SMG || hero.busted || aimW > .2f;
+        hero.mode != PM_FOOT || act == A_CLIMB || act == A_FENCE || act == A_ROLL || act == A_HIT || twoHand() || hero.busted || aimW > .2f;
     stowT = busy && !(hero.mode == PM_ENTER && stage == S_WALK) ? .8f : stowT - dt;
     stow = damp(stow, stowT > 0 ? 1 : 0, 11, dt);
     if (hero.mode == PM_RAGDOLL) {
@@ -57754,6 +59656,50 @@ struct Player {
     b.box({.20f, 0, .112f}, {.004f, .003f, .008f});
     b.box({-.02f, 0, .112f}, {.008f, .008f, .007f});
     gun[WP_SMG].upload(m);
+    // Street Sweeper 12G Pump Shotgun
+    m.clear();
+    b.st = S(0x202226, M_METAL, .36f, 0, .65f);
+    b.roundBox({.07f, 0, .072f}, {.15f, .022f, .032f}, .006f);
+    b.st = S(0x363a40, M_METAL, .28f, 0, .8f);
+    b.cyl({.18f, 0, .086f}, {.62f, 0, .086f}, .013f, .013f, 10);
+    b.cyl({.18f, 0, .058f}, {.56f, 0, .058f}, .012f, .012f, 10);
+    b.st = S(0x744222, M_PLAIN, .55f);
+    b.roundBox({.31f, 0, .056f}, {.095f, .022f, .020f}, .007f);
+    b.roundBox({-.16f, 0, .042f}, {.14f, .018f, .048f}, .008f);
+    gun[WP_SHOTGUN].upload(m);
+    // Al-Saqr RPG-7 Launcher
+    m.clear();
+    b.st = S(0x465238, M_METAL, .48f, 0, .4f);
+    b.cyl({-.38f, 0, .11f}, {.46f, 0, .11f}, .034f, .034f, 12);
+    b.cyl({-.48f, 0, .11f}, {-.36f, 0, .11f}, .058f, .034f, 12);
+    b.st = S(0x7c4f28, M_PLAIN, .62f);
+    b.cyl({-.14f, 0, .11f}, {.18f, 0, .11f}, .042f, .042f, 10);
+    b.roundBox({.02f, 0, .03f}, {.022f, .016f, .068f}, .005f);
+    b.roundBox({.20f, 0, .04f}, {.020f, .015f, .056f}, .005f);
+    b.st = S(0x344428, M_METAL, .42f, 0, .5f);
+    b.cyl({.46f, 0, .11f}, {.60f, 0, .11f}, .034f, .062f, 12);
+    b.cyl({.60f, 0, .11f}, {.74f, 0, .11f}, .062f, .012f, 12);
+    gun[WP_RPG].upload(m);
+    // Pulse Impulse Cannon (Gunmetal + Saudi Gold + Glowing Cyan Core)
+    m.clear();
+    b.st = S(0x1c222a, M_METAL, .32f, 0, .7f);
+    b.roundBox({.12f, 0, .078f}, {.22f, .036f, .046f}, .010f);
+    b.st = S(0xe2b242, M_METAL, .28f, 0, .85f);
+    b.box({.34f, .024f, .092f}, {.18f, .009f, .012f});
+    b.box({.34f, -.024f, .092f}, {.18f, .009f, .012f});
+    b.box({.34f, 0, .052f}, {.18f, .016f, .010f});
+    b.st = S(0x40e8ff, M_GLOW, .2f, 1);
+    b.cyl({.12f, 0, .080f}, {.50f, 0, .080f}, .016f, .020f, 10);
+    b.st = S(0x14161a, M_PLAIN, .7f);
+    b.roundBox({-.02f, 0, .0f}, {.024f, .016f, .062f}, .005f);
+    gun[WP_GRAV].upload(m);
+    // Bouncing Frag Grenade
+    m.clear();
+    b.st = S(0x3c4a34, M_METAL, .5f, 0, .4f);
+    b.ball({.04f, 0, .04f}, {.046f, .046f, .058f}, 10, 7);
+    b.st = S(0xdca83c, M_METAL, .35f, 0, .7f);
+    b.box({.04f, 0, .105f}, {.018f, .018f, .016f});
+    gun[WP_GRENADE].upload(m);
   }
   void drawItem(const Skel &k, int item, vec3 aim = {0, 0, 0}) {  // whatever anyone holds in the right fist: Weapon in the low bits, 16 for the muzzle flash.
                                                                   // aim: where a gun points, else along the forearm. Police use it too
@@ -57775,11 +59721,13 @@ struct Player {
     mat4 X = frame(x, cross(z, x), z, o);
     R.inst(&gun[w], X);
     if (item & 16) {
-      vec3 m = xform(X, {w == WP_SMG ? .40f : .20f, 0, .075f});
-      R.light(m, vec3{1, .72f, .35f} * 4.f, 3.6f);
+      vec3 m = xform(X, {w == WP_RPG ? .72f : twoHand(w) ? .48f : .20f, 0, .08f});
+      vec3 lc = w == WP_GRAV ? vec3{.32f, .92f, 1.f} * 5.f : vec3{1, .72f, .35f} * 4.f;
+      R.light(m, lc, 4.5f);
     }
   }
   void draw(MB &b, const Snap &s, const View &v) {
+    drawProj(b);
     if (s.flags & SNF_HIDE) return;
     bool hide = false;
     if (hide || len(v.eye - s.sk.j[J_HEAD]) < .42f) return;
@@ -59369,7 +61317,7 @@ void Police::fly(float dt) {
     float s = 0;
     int w = streets.nearest(who, s);
     vec3 d{1, 0, 0}, t = w >= 0 ? streets.at(2 * w, s, &d) : who;
-    const bool open = w < 0 || len(flat(t - who)) > 45 || inRiver(who.x) || (w < (int)gMap.road.size() && gMap.road[w].kind == RK_BRIDGE);
+    const bool open = w < 0 || len(flat(t - who)) > 45 || inRiver(who.x, who.z) || (w < (int)gMap.road.size() && gMap.road[w].kind == RK_BRIDGE);
     vec3 back = norm(flat(c.p - who) + vec3{.01f, 0, 0});
     if (open)
       c.via = who + back * 24.f + vec3{-d.z, 0, d.x} * 20.f;
@@ -70235,7 +72183,11 @@ struct Hud {
   int starsWas = 0, weapWas = 0;
   void corner(float dt) {
     const float xr = ink.W - 28;
+#ifdef __EMSCRIPTEN__
+    float y = (gWasmTouchUi && ink.W < 620) ? 62.f : 24.f;
+#else
     float y = 24;
+#endif
     if ((double)hero.cash != cashFrom && fabs((double)hero.cash - cashFrom) > .5) {
       gain = (long)((double)hero.cash - cashFrom);
       cashFrom = (double)hero.cash;
@@ -70258,8 +72210,12 @@ struct Hud {
       ink.shade(xr - 65, y, 66, 68, 13, 6, C(0, .45f));
       ink.box(xr - 64, y, 64, 64, 13, C(0xffffff));
       ink.box(xr - 60.5f, y + 3.5f, 57, 57, 10, C(Ink::CAB), C(0xf09a12), 2.2f, C(Ink::NIGHT));
-      static const int ic[] = {IC_FIST, IC_BAT, IC_PISTOL, IC_SMG};
-      ink.icon(ic[hero.weapon], xr - 32, y + 32, 43, C(Ink::NIGHT));
+      static const int ic[WP_N] = {IC_FIST, IC_BAT, IC_PISTOL, IC_SMG, IC_SMG, IC_SMG, IC_SMG, IC_PISTOL};
+      if (hero.weapon < WP_SHOTGUN) {
+        ink.icon(ic[hero.weapon], xr - 32, y + 32, 43, C(Ink::NIGHT));
+      } else {
+        ink.text(FN_STEN, 19, xr - 32, y + 32, C(Ink::NIGHT), WP_SHORT[hero.weapon], 0);
+      }
     }
     if (hero.weapon >= WP_PISTOL) {
       int n = hero.ammo[hero.weapon];
@@ -70301,6 +72257,18 @@ struct Hud {
       ink.box(xr - bw, y - 2, bw, 4, 2, C(Ink::NIGHT, .7f));
       ink.box(xr - bw, y - 2, bw * hero.stamina, 4, 2, C(Ink::CAB));
       y += 9;
+    }
+    if (hero.riding() || gSand.nitro < .99f) {
+      ink.shade(xr - bw - 4, y - 2, bw + 8, 12, 4, 3, C(0, .34f));
+      ink.box(xr - bw, y, bw, 8, 4, C(Ink::NIGHT, .74f));
+      ink.box(xr - bw, y, bw * sat(gSand.nitro), 8, 4, C(gSand.nitroOn ? 0x52e8ff : 0xfbb51c));
+      ink.text(FN_CAPS, 10, xr - bw - 8, y + 4, C(gSand.nitroOn ? 0x52e8ff : Ink::PAPER), "NOS", 1, ol(1.6f));
+      y += 14;
+    }
+    if (gSand.slowMo || gSand.focus < .98f) {
+      ink.box(xr - bw, y, bw, 5, 2.5f, C(Ink::NIGHT, .72f));
+      ink.box(xr - bw, y, bw * sat(gSand.focus), 5, 2.5f, C(gSand.slowMo ? 0xf6c94c : 0xc0b8d8));
+      y += 10;
     }
     // wanted
     int st = hero.stars();
@@ -70353,58 +72321,76 @@ struct Hud {
     nameT += dt;
     if (dialA < .02f || !c || !c->on) return;
     const VehSpec &q = c->s();
-    const float r = 84, cx = ink.W - 28 - r, cy = ink.H - 28 - r + 50 * (1 - dialA), mph = len(c->v) * 2.237f;
+    const bool metric = inTahlia(s.pos.x, s.pos.z) || onCauseway(s.pos.x, s.pos.z);
+    const float spd = len(c->v) * (metric ? 3.6f : 2.237f);
+#ifdef __EMSCRIPTEN__
+    const bool touchMode = gWasmTouchUi;
+    const bool land = ink.W > ink.H;
+    const float r = touchMode ? (land ? 56.f : 48.f) : 84.f;
+    const float sc = r / 84.f;
+    const float cx = touchMode ? (land ? ink.W * .5f : ink.W - 22.f - r) : (ink.W - 28.f - r);
+    const float cy = touchMode ? (land ? (ink.H - 16.f - r + 40 * (1 - dialA)) : (cornerY + r + 14.f - 30 * (1 - dialA)))
+                               : (ink.H - 28.f - r + 50 * (1 - dialA));
+#else
+    const bool touchMode = false;
+    const float r = 84.f, sc = 1.f, cx = ink.W - 28 - r, cy = ink.H - 28 - r + 50 * (1 - dialA);
+#endif
     bool pedal = q.cls == VC_BICYCLE;
     Ink::Dim dim(ink, dialA);
-    int top = pedal ? 40 : (int)ceilf(q.vmax * 2.237f * 1.08f / 20) * 20, step = top > 160 ? 40 : top > 60 ? 20 : 10;
+    int top = pedal ? (metric ? 60 : 40) : (int)ceilf(q.vmax * (metric ? 3.6f : 2.237f) * 1.12f / 20) * 20;
+    int step = top > 200 ? 40 : top > 120 ? 40 : top > 60 ? 20 : 10;
     const float a0 = PI * .76f, sp = PI * 1.48f;
-    needle = damp(needle, mph, 14, dt);
-    ink.shade(cx - r - 5, cy - r - 2, 2 * r + 10, 2 * r + 12, r + 6, 9, C(0, .45f));
-    ink.disc(cx, cy, r + 5, C(Ink::NIGHT, .92f));
+    needle = damp(needle, spd, 14, dt);
+    ink.shade(cx - r - 5 * sc, cy - r - 2 * sc, 2 * r + 10 * sc, 2 * r + 12 * sc, r + 6 * sc, 9 * sc, C(0, .45f));
+    ink.disc(cx, cy, r + 5 * sc, C(Ink::NIGHT, .92f));
     ink.disc(cx, cy, r, C(0x1b1920, .90f));
-    ink.ring(cx, cy, r + 3.4f, 1.3f, C(Ink::CAB, .95f));
+    ink.ring(cx, cy, r + 3.4f * sc, 1.3f, C(Ink::CAB, .95f));
     if (!pedal) {
       float red = c->kind < VK_SPORTBIKE    ? FEEL[c->kind].red
                   : c->kind == VK_SPORTBIKE ? 11500.f
                   : c->kind == VK_CHOPPER   ? 5600.f
                                             : 8200.f,
             u = sat(c->rpm / red);
-      ink.arc(cx, cy, r - 5, 6, a0, a0 + sp * .86f, C(0x3a3741));
-      ink.arc(cx, cy, r - 5, 6, a0 + sp * .86f, a0 + sp, C(0x7a2318));
-      ink.arc(cx, cy, r - 5, 6, a0, a0 + sp * std::min(u, .86f), C(Ink::PAPER));
-      if (u > .86f) ink.arc(cx, cy, r - 5, 6, a0 + sp * .86f, a0 + sp * u, C(Ink::STOP));
+      ink.arc(cx, cy, r - 5 * sc, 6 * sc, a0, a0 + sp * .86f, C(0x3a3741));
+      ink.arc(cx, cy, r - 5 * sc, 6 * sc, a0 + sp * .86f, a0 + sp, C(0x7a2318));
+      ink.arc(cx, cy, r - 5 * sc, 6 * sc, a0, a0 + sp * std::min(u, .86f), C(Ink::PAPER));
+      if (u > .86f) ink.arc(cx, cy, r - 5 * sc, 6 * sc, a0 + sp * .86f, a0 + sp * u, C(Ink::STOP));
     }
     for (int v = 0; v <= top; v += step / 2) {
       float a = a0 + sp * v / top;
       bool big = v % step == 0;
       vec2 d{cosf(a), sinf(a)}, o{cx, cy};
-      ink.line(o + d * (r - 11.f), o + d * (big ? r - 20.f : r - 16.f), big ? 2.2f : 1.4f, C(Ink::PAPER, big ? .95f : .55f));
-      if (big) ink.text(FN_DIN, 14.5f, cx + d.x * (r - 31), cy + d.y * (r - 31), C(Ink::PAPER, .92f), fmt("%d", v), 0);
+      ink.line(o + d * (r - 11.f * sc), o + d * (big ? r - 20.f * sc : r - 16.f * sc), big ? 2.0f : 1.3f, C(Ink::PAPER, big ? .95f : .55f));
+      if (big && (!touchMode || v % (step * 2) == 0 || top <= 120))
+        ink.text(FN_DIN, 14.5f * std::max(.78f, sc), cx + d.x * (r - 30 * sc), cy + d.y * (r - 30 * sc), C(Ink::PAPER, .92f), fmt("%d", v), 0);
     }
     {
       float a = a0 + sp * sat(needle / top);
       vec2 d{cosf(a), sinf(a)}, n{-d.y, d.x}, o{cx, cy};
-      ink.poly({o - d * 12.f + n * 3.2f, o + d * (r - 14.f) + n * .9f, o + d * (r - 14.f) - n * .9f, o - d * 12.f - n * 3.2f}, C(Ink::STOP));
-      ink.disc(cx, cy, 9, C(0x2b2932), 1.4f, C(0x5b5762));
+      ink.poly({o - d * (12.f * sc) + n * (3.2f * sc), o + d * (r - 14.f * sc) + n * (.9f * sc), o + d * (r - 14.f * sc) - n * (.9f * sc),
+                o - d * (12.f * sc) - n * (3.2f * sc)},
+               C(Ink::STOP));
+      ink.disc(cx, cy, 9 * sc, C(0x2b2932), 1.4f, C(0x5b5762));
     }
-    ink.text(FN_STEN, 35, cx, cy + 35, C(0xffffff), fmt("%.0f", mph), 0, ol(2.4f, 0x1b1920));
-    ink.text(FN_CAPS, 10.5f, cx, cy + 57, C(Ink::CAB), "MPH", 0);
+    ink.text(FN_STEN, 35 * std::max(.72f, sc), cx, cy + 34 * sc, C(0xffffff), fmt("%.0f", spd), 0, ol(2.2f, 0x1b1920));
+    ink.text(FN_CAPS, 10.5f * std::max(.82f, sc), cx, cy + 56 * sc, C(Ink::CAB), metric ? "KM/H" : "MPH", 0);
     if (!pedal) {
       float back = dot(c->v, c->fwd());
       std::string g = back < -.6f ? "R" : len(c->v) < .4f && c->thr == 0 ? "N" : fmt("%d", c->gear);
-      ink.box(cx - 10, cy + 65, 20, 18, 4, C(back < -.6f ? Ink::STOP : Ink::CAB));
-      ink.text(FN_CAPS, 14, cx, cy + 74.5f, C(Ink::NIGHT), g, 0);
+      float gw = 20 * std::max(.82f, sc), gh = 18 * std::max(.82f, sc);
+      ink.box(cx - gw * .5f, cy + 64 * sc, gw, gh, 4, C(back < -.6f ? Ink::STOP : Ink::CAB));
+      ink.text(FN_CAPS, 14 * std::max(.82f, sc), cx, cy + 64 * sc + gh * .52f, C(Ink::NIGHT), g, 0);
     }
-    if (q.cls == VC_CAR)
-      shape(*c, cx - r - 37, cy + 42);
+    if (q.cls == VC_CAR && (!touchMode || ink.W > ink.H))
+      shape(*c, cx - r - 36 * sc, cy + 34 * sc);
     else if (c->health < .75f && !pedal)
-      ink.icon(c->health < .3f ? IC_FLAME : IC_WRENCH, cx - r - 20, cy + 62, 24,
+      ink.icon(c->health < .3f ? IC_FLAME : IC_WRENCH, cx - r - 20 * sc, cy + 52 * sc, 22,
                C(c->health < .3f && fmodf(t, .4f) < .2f ? 0xffffff
                  : c->health < .3f                      ? Ink::STOP
                                                         : Ink::CAB),
                ol(2));
-    take(cx - r - 8, cy - r - 8, 2 * r + 40, 2 * r + 40);
-    if (q.cls == VC_CAR) take(cx - r - 60, cy, 60, 100);
+    take(cx - r - 8, cy - r - 8, 2 * r + 24, 2 * r + 24);
+    if (q.cls == VC_CAR && (!touchMode || ink.W > ink.H)) take(cx - r - 60 * sc, cy, 60 * sc, 96 * sc);
   }
   // The car from above: each part takes the colour of its state.
   void shape(const Vehicle &c, float cx, float cy) {
@@ -70474,11 +72460,18 @@ struct Hud {
     }
     distT += dt;
     streetT += dt;
+#ifdef __EMSCRIPTEN__
+    const bool touchTop = gWasmTouchUi;
+    float y = touchTop ? (ink.W < 620 ? 174.f : 104.f) : (ink.H - 28 - 168 - 26);
+#else
+    const bool touchTop = false;
     float y = ink.H - 28 - 168 - 26;
+#endif
     float a = sat(distT * 3) * sat((5.2f - distT) * 1.5f), b = sat(streetT * 4) * sat((4 - streetT) * 1.8f);
     if (b > .01f && !street.empty()) {
       Ink::Dim d(ink, b);
-      float w = ink.width(FN_DIN, 19, street, .04f) + 24, x = 30 - 16 * (1 - sat(streetT * 4));
+      float w = ink.width(FN_DIN, 19, street, .04f) + 24;
+      float x = touchTop ? (ink.W * .5f - w * .5f) : (30 - 16 * (1 - sat(streetT * 4)));
       ink.shade(x - 1, y - 12, w + 2, 27, 4, 4, C(0, .4f));
       ink.box(x, y - 13, w, 26, 4, C(Ink::SIGN), {0, 0, 0, -1}, 1.6f, C(0xeaf4ec));
       Fx f;
@@ -70489,18 +72482,24 @@ struct Hud {
     if (a > .01f && dist >= 0) {
       const float up = b > .01f ? 1.f : 0.f;
       lift = a < .3f ? up : damp(lift, up, 16, dt);
-      y -= 32 * lift;
+      y -= 30 * lift;
       std::string n = DS_NAME[dist];
       Fx f = ol(2.8f, Ink::NIGHT, 2);
       f.track = .02f;
-      Ink::Turn r(ink, 30, y, -.03f);
-      ink.text(FN_MARK, 30, 30 - 20 * (1 - sat(distT * 3)), y, C(0xffffff, a), n, -1, f);
-      take(28, y - 24, ink.width(FN_MARK, 30, n, .02f), 42);
+      if (touchTop) {
+        ink.text(FN_MARK, 24, ink.W * .5f, y, C(0xffffff, a), n, 0, f);
+      } else {
+        Ink::Turn r(ink, 30, y, -.03f);
+        ink.text(FN_MARK, 30, 30 - 20 * (1 - sat(distT * 3)), y, C(0xffffff, a), n, -1, f);
+        take(28, y - 24, ink.width(FN_MARK, 30, n, .02f), 42);
+      }
     }
     if (nameT < 3.6f && dialA > .1f) {
-      float q = sat(nameT * 4) * sat((3.6f - nameT) * 2.4f), z = 29;
+      float q = sat(nameT * 4) * sat((3.6f - nameT) * 2.4f), z = touchTop ? 24.f : 29.f;
       const std::string &n = dialName;
-      float w = ink.width(FN_MARK, z, n), x = ink.W - 30, yy = ink.H - 28 - 168 - 30;
+      float w = ink.width(FN_MARK, z, n);
+      float x = touchTop ? (ink.W * .5f + w * .5f + 6.f) : (ink.W - 30.f);
+      float yy = touchTop ? (ink.W > ink.H ? ink.H - 150.f : cornerY + 132.f) : (ink.H - 28 - 168 - 30);
       Ink::Dim d(ink, q);
       Ink::Turn r(ink, x, yy, -.045f);
       {
@@ -70591,7 +72590,7 @@ struct Hud {
   }
   // The combo from yb upwards; returns the height it took.
   float combo(const Skater &k, float yb, float dt) {
-    const float X = ink.W * .5f, room = std::min(ink.W - 2 * 236, 780.f);
+    const float X = ink.W * .5f, room = std::min(std::max(ink.W - 2 * 236, ink.W * .86f), 780.f);
     int big = -1, prev = -1;
     float held = 0;
     for (int i = 0; i < (int)k.pops.size(); i++)
@@ -70684,7 +72683,7 @@ struct Hud {
       sum.clear();
       z = 40;
     }
-    z *= std::min(1.f, (ink.W - 2 * 236) / ink.width(FN_MARK, z, word)) * (lerp(1.7f, 1, 1 - (1 - in) * (1 - in)) + .06f * sinf(sat(k.bannerT / .3f) * PI));
+    z *= std::min(1.f, std::max(ink.W - 2 * 236, ink.W * .86f) / ink.width(FN_MARK, z, word)) * (lerp(1.7f, 1, 1 - (1 - in) * (1 - in)) + .06f * sinf(sat(k.bannerT / .3f) * PI));
     y += z * .55f;
     {
       Ink::Turn r(ink, X, y, -.045f);
@@ -70816,7 +72815,7 @@ struct Hud {
       if (!tm.empty()) c.push_back({0, digitW(FN_STEN, 31) * 3 + ink.width(FN_STEN, 31, ":") + (gDash.timer > 599 ? digitW(FN_STEN, 31) : 0) + 26});
       if (!gDash.countName.empty()) c.push_back({1, ink.width(FN_CAPS, 14, gDash.countName) + 10 + ink.width(FN_STEN, 25, ct) + 28});
       if (gDash.meter >= 0) c.push_back({2, std::max(130.f, ink.width(FN_CAPS, 12.5f, gDash.meterName)) + 28});
-      const float room = ink.W - 2 * 362;
+      const float room = std::max(ink.W - 2 * 362, ink.W * .86f);
       size_t i = 0;
       while (i < c.size()) {
         size_t e = i;
@@ -70939,7 +72938,7 @@ struct Hud {
       gDash.lineT = 0;
       return 0;
     }
-    const float X = ink.W * .5f, z = 22, room = std::min(ink.W - 2 * 240, 760.f), ww = l.who.empty() ? 0 : ink.width(FN_CAPS, z * .92f, l.who + ":") + 9;
+    const float X = ink.W * .5f, z = ink.W < 500 ? 19.f : 22.f, room = std::min(std::max(ink.W - 2 * 240, ink.W * .88f), 760.f), ww = l.who.empty() ? 0 : ink.width(FN_CAPS, z * .92f, l.who + ":") + 9;
     auto v = ink.even(FN_BODY, z, l.text, room - ww);
     if (v.empty()) return 0;
     float h = v.size() * 27.f + 8, wide = 0;
@@ -71161,7 +73160,12 @@ struct Hud {
     }
     // left column. Advice waits while a big title needs the room
     {
-      float y = score(k, s, dt, 24);
+#ifdef __EMSCRIPTEN__
+      float y0 = gWasmTouchUi ? (ink.W < 620 ? 142.f : (ink.H < 440 ? 98.f : 120.f)) : 24.f;
+#else
+      float y0 = 24.f;
+#endif
+      float y = score(k, s, dt, y0);
       Ink::Dim calm(ink, 1 - helpA);
       y = task(y, dt);
       const bool wait = !gDash.big.empty() && y > 122;
@@ -71200,9 +73204,39 @@ struct Hud {
       }
       notes(k, y + 2);
     }
+    // Live Hajwala Drift Combo pill, Saher strobe flash, Slow-Mo border & Sandbox Banners
+    if (gSand.saherFlash > .01f) {
+      ink.box(0, 0, ink.W, ink.H, 0, C(0xffffff, sat(gSand.saherFlash) * .62f));
+    }
+    if (gSand.slowMo) {
+      ink.box(0, 0, ink.W, 4, 0, C(0xf6c94c, .85f));
+      ink.box(0, ink.H - 4, ink.W, 4, 0, C(0xf6c94c, .85f));
+    }
+    if (gSand.driftPts >= 40.f && gSand.driftHold > 0.f && hero.mode == PM_CAR) {
+      const float cx = ink.W * .5f, cy = ink.H < 440 ? 96.f : 116.f;
+      std::string lbl = fmt("HAJWALA DRIFT  %s  x%d", commas((long)gSand.driftPts).c_str(), gSand.driftMult);
+      float w = ink.width(FN_STEN, 24, lbl) + 36;
+      ink.plate(cx - w * .5f, cy - 18, w, 38, .86f, 10);
+      ink.box(cx - w * .5f + 4, cy + 14, (w - 8) * sat(gSand.driftHold / 1.6f), 4, 2, C(0xfbb51c));
+      ink.text(FN_STEN, 24, cx, cy - 1, C(0xfbb51c), lbl, 0, ol(2.2f, Ink::NIGHT, 1));
+    }
+    if (gSand.bannerT > .01f && !gSand.bannerTitle.empty()) {
+      const float cx = ink.W * .5f, cy = ink.H < 440 ? 138.f : 162.f;
+      float a = sat(gSand.bannerT * 4.f);
+      Ink::Dim d(ink, a);
+      float w = std::max(ink.width(FN_STEN, 24, gSand.bannerTitle), ink.width(FN_BODY, 15, gSand.bannerSub)) + 44;
+      ink.plate(cx - w * .5f, cy - 22, w, gSand.bannerSub.empty() ? 38 : 50, .88f, 10);
+      ink.text(FN_STEN, 24, cx, cy - 4, C(gSand.bannerCol), gSand.bannerTitle, 0, ol(2.2f, Ink::NIGHT, 1));
+      if (!gSand.bannerSub.empty()) ink.text(FN_BODY, 15, cx, cy + 16, C(Ink::PAPER), gSand.bannerSub, 0);
+    }
     // from the foot of the screen upwards
+#ifdef __EMSCRIPTEN__
+    float yb = (gWasmTouchUi && ink.W < 640) ? H - 210.f : H - 14.f;
+    bool strips = !gWasmTouchUi && (playT < 240 || modeT < 20 || stillT > 6) && !over;
+#else
     float yb = H - 14;
     bool strips = (playT < 240 || modeT < 20 || stillT > 6) && !over;
+#endif
     stripA = damp(stripA, strips ? 1.f : 0.f, 6, dt);
     const float side = 28 + 168 + 14, dialSide = dialA > .5f ? side + (s.mode == PM_CAR ? 58 : 0) : 28;
     float x0 = side, x1 = ink.W - dialSide;
@@ -71606,6 +73640,27 @@ struct Chart {
       }
     for (float x : {BR_TOWER_E, BR_TOWER_W})
       for (float s : {-1.f, 1.f}) rect(x - 5, BR_Z + s * 15 - 4, x + 5, BR_Z + s * 15 + 4, C(0xb0563a));
+    // Al-Tahlia Saudi Drift District & East River Causeways on the City Map and Minimap
+    rect(TAHLIA_X0, TAHLIA_Z0, TAHLIA_X1, TAHLIA_Z1, C(0x887454));
+    rect(2538, CAUSE_Z0 - 18, 2582, CAUSE_Z1 + 18, C(0x6d6860));
+    rect(TAHLIA_X0, 140, 3238, 180, C(0x6d6860));
+    rect(TAHLIA_X0, CAUSE_Z0 - 18, 3238, CAUSE_Z0 + 18, C(0x6d6860));
+    rect(TAHLIA_X0, CAUSE_Z1 - 18, 3238, CAUSE_Z1 + 18, C(0x6d6860));
+    rect(3202, CAUSE_Z0 - 18, 3238, CAUSE_Z1 + 18, C(0x6d6860));
+    rect(2750, -750, 3180, 70, C(0x4f4c52));
+    rect(2560, -362, 2765, -318, C(0x6d6860));
+    rect(2938, 60, 2982, 170, C(0x6d6860));
+    rect(3170, -362, 3220, -318, C(0x6d6860));
+    for (float rz : {CAUSE_Z0, 160.f, CAUSE_Z1}) {
+      disc(2560, rz, 54, C(0x6d6860));
+      disc(2560, rz, 15, C(GREEN));
+      disc(2560, rz, 7.5f, C(0x289098));
+    }
+    rect(2337, -408, 2453, -272, C(0xbfa064));
+    for (float cz : {CAUSE_Z0, CAUSE_Z1}) {
+      band({{SHORE_E - 6, cz}, {TAHLIA_X0 + 6, cz}}, CAUSE_HW + 2.5f, 2.2f, C(0x242028));
+      band({{SHORE_E - 6, cz}, {TAHLIA_X0 + 6, cz}}, CAUSE_HW, 1.4f, C(0xd9be8a));
+    }
   }
   // Outlines of the great buildings, each in a warmer tone than the rows around it.
   void special(const Block &b) {
@@ -71707,7 +73762,9 @@ struct Chart {
              {"HELIPORT", {-522, 946}, 1},           {"GREEN PIER", {-566, 191}, 1},          {"FERRIES", {-510, 495}, 1},
              {"QUARRY MOTOCROSS", {-1696, 606}, 0},  {"EXPORT TERMINAL", {-1208, 585}, 0},    {"CLIFF ROAD", {-1352, 110}, 1},
              {"MARINA", {-1222, -399}, 1},           {"COFFEE WORKS", {-1240, -165}, 1},      {"TANK FARM", {-1291, 830}, 1},
-             {"SLANT TOWER", mid(ALEX, 53), 1}};
+             {"SLANT TOWER", mid(ALEX, 53), 1},       {"AL-TAHLIA BLVD", {2560, 160}, 0},       {"AL-RIYADH DRIFTWAY", {2560, 560}, 0},
+             {"HAJWALA ARENA", {2965, -340}, 0},      {"AL-MAMLAKA TOWER", {2395, -340}, 0},    {"34TH ST CAUSEWAY", {2084, 988}, 1},
+             {"59TH ST CAUSEWAY", {2084, -912}, 1},   {"KINGDOM CIRCLE", {2560, -912}, 1}};
     for (int law = 0; law < 2; law++) {
       std::vector<const void *> seen;
       for (auto &j : gMap.node) {
@@ -71818,7 +73875,7 @@ struct Chart {
     if (!job.valid() && (len(to - wayTo) > 4 || wayT > 1.6f || (off > 30 && wayT > .5f))) {
       wayT = 0;
       wayAsk = to;
-      job = std::async(std::launch::async, [from, to, head] {
+      auto solve = [from, to, head] {
         auto w = gMap.route(from, to, head);
         if (!w.empty()) return w;
         vec3 q = to;
@@ -71829,7 +73886,14 @@ struct Chart {
             q = n.p;
           }
         return gMap.route(from, q, head);
-      });
+      };
+#ifdef __EMSCRIPTEN__
+      way = solve();
+      wayTo = wayAsk;
+      wayAt = 0;
+#else
+      job = std::async(std::launch::async, solve);
+#endif
     }
     std::vector<vec2> p;
     if (len(flat(to - from)) > 14 && way.size() > 1) {
@@ -72281,7 +74345,7 @@ struct SaveData {
   double secs = 0, way[4] = {};
   bool gone = false, asked = false, pinned = false;  // gone: the Vesper at the barricade has been taken; asked: Murray has rung about his cars
   bool music = true, shake = true, invert = false, mute = false;
-  int gain = 2, sky = 0, view[2] = {};  // the options, which outlive a game. mute: car radios stay off; view: the cameras
+  int gain = 2, sky = 0, view[2] = {}, quality = 2, tonemap = 0, mblur = 1;  // the options, which outlive a game. mute: car radios stay off; view: the cameras
   bool begun() const { return jobs || secs >= 1; }
   // Every line of the file: written, read and compared through this one list, what matters most first.
   template <class V>
@@ -72327,6 +74391,9 @@ struct SaveData {
     v.num("invert", invert, 0, 1);
     v.num("mouse", gain, 0, 4);
     v.num("weather", sky, 0, 3);
+    v.num("quality", quality, 0, 3);
+    v.num("tonemap", tonemap, 0, 1);
+    v.num("mblur", mblur, 0, 2);
     v.num("radio_off", mute, 0, 1);
     v.row("camera", view, 2, 0, 2);
   }
@@ -72441,12 +74508,16 @@ struct Saves {
   }  // result: 1 written, 2 not
 
   static std::string folder() {
+#ifdef __EMSCRIPTEN__
+    return "";
+#else
     const char *h = getenv("HOME");
     if (!h || *h != '/') {
       const passwd *w = getpwuid(getuid());
       h = w ? w->pw_dir : nullptr;
     }
     return h && *h == '/' ? std::string(h) + "/Library/Application Support/GRIDLOCK 02" : "";
+#endif
   }
   static std::string text(SaveData d) {
     SaveOut o;
@@ -72504,6 +74575,14 @@ struct Saves {
     off = false;
     dir = d;
     held = SaveData();
+#ifdef __EMSCRIPTEN__
+    if (char *raw = js_save_read()) {
+      std::string s(raw);
+      free(raw);
+      SaveData q;
+      if (parse(s, q)) held = q;
+    }
+#else
     const std::string f = dir + "/save.txt", aside = dir + "/save.bad.txt";
     struct stat st;
     if (!dir.empty() && !stat(f.c_str(), &st)) {
@@ -72526,6 +74605,7 @@ struct Saves {
         if (text(q) != s) write(dir, "save.bad.txt", s);
       }
     }
+#endif
     ours = !held.begun();
     on = lost = told = false;
     due = -1;
@@ -72567,12 +74647,19 @@ struct Saves {
     lastIdle = idle;
     loud = loud_;
     held = d;
-    ours = busy = true;
+    ours = true;
     writes++;
+#ifdef __EMSCRIPTEN__
+    js_save_write(s.c_str());
+    result = 1;
+    busy = false;
+#else
+    busy = true;
     pen = std::thread([this, s, to = dir] {
       result = write(to, "save.txt", s) ? 1 : 2;
       busy = false;
     });
+#endif
     return true;
   }
   // Once a picture while he plays: anything worth telling is written half a second later, the rest once a minute.
@@ -72611,7 +74698,14 @@ struct Saves {
     if (on && (ours || take().secs > 60)) d = take();
     keep(d);
     const std::string s = text(d);
+#ifdef __EMSCRIPTEN__
+    if (s != last) {
+      js_save_write(s.c_str());
+      last = s;
+    }
+#else
     if (s != last && write(dir, "save.txt", s)) last = s;
+#endif
     off = true;
   }
 
@@ -72806,18 +74900,31 @@ struct Front {
       case 5:
         sky = (sky + d + 4) % 4;
         break;
+      case 6:
+        R.gfx.setPreset((R.gfx.quality + d + 4) % 4);
+        break;
+      case 7:
+        R.gfx.toneMap = (R.gfx.toneMap + d + 2) % 2;
+        break;
+      case 8:
+        R.gfx.motionBlur = (R.gfx.motionBlur + d + 3) % 3;
+        break;
     }
   }
-  static const int OPT_N = 6;
+  static const int OPT_N = 9;
   std::string optValue(int i) const {
     static const char *D[] = {"DAWN", "MORNING", "NOON", "AFTERNOON", "GOLDEN HOUR", "NIGHT", "MIDNIGHT"}, *S[] = {"AS IT COMES", "CLEAR", "RAIN", "FOG"},
-                      *G[] = {"SLOW", "EASY", "NORMAL", "QUICK", "FAST"};
+                      *G[] = {"SLOW", "EASY", "NORMAL", "QUICK", "FAST"}, *Q[] = {"LOW", "MEDIUM", "HIGH", "ULTRA"}, *T[] = {"AGX", "ACES"},
+                      *B[] = {"OFF", "SUBTLE", "CINEMATIC"};
     return i == 0   ? snd.music ? "ON" : "OFF"
            : i == 1 ? shake ? "ON" : "OFF"
            : i == 2 ? invert ? "ON" : "OFF"
            : i == 3 ? G[gain]
            : i == 4 ? D[dayPart(title ? startHour : gEnv.hour)]
-                    : S[sky];
+           : i == 5 ? S[sky]
+           : i == 6 ? Q[R.gfx.quality]
+           : i == 7 ? T[R.gfx.toneMap]
+                    : B[R.gfx.motionBlur];
   }
 
   // ---- handling. Returns what the game should do ----
@@ -73070,8 +75177,8 @@ struct Front {
       ink.box(0, 0, W_, H, 0, C(Ink::NIGHT, .40f));
       ink.side(0, 0, W_ * .75f, H, C(Ink::NIGHT, .72f), C(Ink::NIGHT, 0));
     }
-    const float bx = 392, bw = std::min(W_ - bx - 44, 900.f), by = title ? 262 : 160,
-                bh = std::min(H - by - 74, page == OPTIONS ? 98 + OPT_N * 48 - 14.f
+    const float bx = 392, bw = std::min(W_ - bx - 44, 900.f), by = title ? (page == OPTIONS ? 176.f : 262.f) : 160.f,
+                bh = std::min(H - by - 74, page == OPTIONS ? 84 + OPT_N * 41 - 12.f
                                            : page == STATS ? 404.f
                                                            : 999.f);
     if (title) {
@@ -73132,22 +75239,22 @@ struct Front {
     Hud::list(tab, x + 26, y + 84, w - 50, h - 92, z);
   }
   void options(float x, float y, float w) {
-    static const char *N[OPT_N] = {"Music", "Camera shake", "Invert look", "Mouse speed", "Time of day", "Weather"};
-    static const int I[OPT_N] = {IC_RADIO, IC_TAPE, IC_CHEV, IC_ARROW, IC_SUN, IC_RAIN};
-    ink.text(FN_STEN, 25, x + 28, y + 32, C(Ink::CAB), "HOW YOU LIKE IT");
-    ink.checkRow(x + 22, y + 56, w - 44, 3.6f, .85f);
+    static const char *N[OPT_N] = {"Music", "Camera shake", "Invert look", "Mouse speed", "Time of day", "Weather", "Graphics", "Tone map", "Motion blur"};
+    static const int I[OPT_N] = {IC_RADIO, IC_TAPE, IC_CHEV, IC_ARROW, IC_SUN, IC_RAIN, IC_WRENCH, IC_FLAME, IC_TAPE};
+    ink.text(FN_STEN, 25, x + 28, y + 30, C(Ink::CAB), "HOW YOU LIKE IT");
+    ink.checkRow(x + 22, y + 52, w - 44, 3.6f, .85f);
     const float vw = 236, vx = x + w - vw - 30;
     valueX = vx + vw * .5f;
     for (int i = 0; i < OPT_N; i++) {
-      float yy = y + 98 + i * 48;
+      float yy = y + 84 + i * 41;
       bool on = i == opt;
-      if (on) ink.box(x + 18, yy - 21, w - 36, 42, 8, C(0x34313b));
-      ink.icon(I[i], x + 46, yy, 23, C(on ? Ink::CAB : Ink::PAPER));
-      ink.text(FN_BODY, 21, x + 74, yy, C(Ink::PAPER), N[i]);
-      ink.box(vx, yy - 15, vw, 30, 6, C(on ? Ink::CAB : 0x24222a));
-      ink.text(FN_CAPS, 17, vx + vw * .5f, yy + .5f, C(on ? Ink::NIGHT : Ink::PAPER), optValue(i), 0);
-      for (float s : {-1.f, 1.f}) ink.icon(IC_CHEV, vx + vw * .5f + s * (vw * .5f - 15), yy, 12, C(on ? Ink::NIGHT : Ink::DUST), Ink::Fx(), s * PI / 2);
-      spots.push_back({x + 18, yy - 23, w - 36, 46, 200 + i});
+      if (on) ink.box(x + 18, yy - 18, w - 36, 36, 8, C(0x34313b));
+      ink.icon(I[i], x + 46, yy, 21, C(on ? Ink::CAB : Ink::PAPER));
+      ink.text(FN_BODY, 19.5f, x + 74, yy, C(Ink::PAPER), N[i]);
+      ink.box(vx, yy - 14, vw, 28, 6, C(on ? Ink::CAB : 0x24222a));
+      ink.text(FN_CAPS, 16, vx + vw * .5f, yy + .5f, C(on ? Ink::NIGHT : Ink::PAPER), optValue(i), 0);
+      for (float s : {-1.f, 1.f}) ink.icon(IC_CHEV, vx + vw * .5f + s * (vw * .5f - 15), yy, 11, C(on ? Ink::NIGHT : Ink::DUST), Ink::Fx(), s * PI / 2);
+      spots.push_back({x + 18, yy - 20, w - 36, 40, 200 + i});
     }
   }
   static std::string miles(double m) { return m * 6.2137e-4 < 10 ? fmt("%.2f mi", m * 6.2137e-4) : fmt("%.1f mi", m * 6.2137e-4); }
@@ -73322,9 +75429,23 @@ struct Front {
       player.sight(v);
       ui.flush(fb, pw, ph);
       hud.live(sk8, s, v, dt);
+#ifdef __EMSCRIPTEN__
+      if (gWasmTouchUi) {
+        const float rr = (ink.H < 440 || ink.W < 640) ? 38.f : 48.f;
+        const float cx = 14.f + rr, ry = (ink.W < 620 ? 58.f : 14.f) + rr;
+        hud.take(10, ry - rr - 4, rr * 2 + 10, rr * 2 + 10);
+        Ink::Dim d(ink, (hero.dead || hero.busted ? sat(1 - hero.deadT * 2.5f) : 1.f) * (1 - hud.sceneA));
+        chart.radar(s, v, dt, cx, ry, rr, ink.dim);
+      } else {
+        hud.take(20, ink.H - 206, 184, 206);
+        Ink::Dim d(ink, (hero.dead || hero.busted ? sat(1 - hero.deadT * 2.5f) : 1.f) * (1 - hud.sceneA));
+        chart.radar(s, v, dt, 28 + 84, ink.H - 28 - 84, 84, ink.dim);
+      }
+#else
       hud.take(20, ink.H - 206, 184, 206);
       Ink::Dim d(ink, (hero.dead || hero.busted ? sat(1 - hero.deadT * 2.5f) : 1.f) * (1 - hud.sceneA));
       chart.radar(s, v, dt, 28 + 84, ink.H - 28 - 84, 84, ink.dim);
+#endif
     }
     if (play && places.dark() > 0) ink.box(0, 0, ink.W, ink.H, 0, Ink::C(0x000000, places.dark()));
     if (play && missions.roll > 5 && !missions.talking()) credits(missions.roll - 5);
@@ -73347,6 +75468,9 @@ void Saves::keep(SaveData &d) const {
   d.invert = front.invert;
   d.gain = front.gain;
   d.sky = front.sky;
+  d.quality = R.gfx.quality;
+  d.tonemap = R.gfx.toneMap;
+  d.mblur = R.gfx.motionBlur;
   d.mute = ears.mute;
   d.view[0] = cam.mode;
   d.view[1] = mcam.mode;
@@ -73358,6 +75482,9 @@ void Saves::options() const {
   front.invert = d.invert;
   front.gain = d.gain;
   front.sky = d.sky;
+  R.gfx.setPreset(d.quality);
+  R.gfx.toneMap = d.tonemap;
+  R.gfx.motionBlur = d.mblur;
   ears.mute = d.mute;
   cam.mode = d.view[0];
   mcam.mode = d.view[1];
@@ -73493,6 +75620,7 @@ void Saves::apply(const SaveData &d) {
     hero.has[i] = d.guns >> i & 1;
     hero.ammo[i] = d.ammo[i];
   }
+  hero.ensureArsenal();
   sk8.cb = Combo();
   sk8.score = d.score;
   sk8.best = d.combo;
@@ -73543,6 +75671,226 @@ void Saves::apply(const SaveData &d) {
 // ============================================================================
 //  24. GAME LOOP + WINDOW
 // ============================================================================
+
+// ---- Saudi Sandbox Runner: Hajwala Drift Scorer, Saher Speed Traps, 12 Golden Supply Crates & Fleet ----
+struct SandboxRunner {
+  static constexpr int CRATE_N = 12, TRAP_N = 4;
+  static vec3 cratePos(int i) {
+    static const vec3 P[CRATE_N] = {
+        {2560, 0, 102},          {2560, 0, 520},          {2560, 0, -520},       {2965, 0, -340},
+        {2965, 0, -510},         {2468, 0, -340},         {2084, 8.6f, 988},     {2084, 8.6f, -912},
+        {0, 0, 0},               {405, 0, 150},           {264, 0, -912},        {-880, 42.5f, BR_Z},
+    };
+    return P[i % CRATE_N];
+  }
+  struct Trap {
+    vec3 p;
+    const char *name;
+  };
+  static Trap trapAt(int i) {
+    static const Trap T[TRAP_N] = {
+        {{2560, 0, 560}, "AL-RIYADH SOUTH"},
+        {{2560, 0, -460}, "AL-RIYADH NORTH"},
+        {{2084, 8.5f, 988}, "34TH CAUSEWAY"},
+        {{2084, 8.5f, -912}, "59TH CAUSEWAY"},
+    };
+    return T[i % TRAP_N];
+  }
+  void spawnSaudiFleet() {
+    if (gSand.fleetSpawned) return;
+    gSand.fleetSpawned = true;
+    struct RideSpec {
+      int kind;
+      vec3 p;
+      float yaw;
+      unsigned col;
+    };
+    static const RideSpec fleet[] = {
+        {VK_SEDAN, {2546, .2f, 232}, -PI / 2, 0xf4f2ea},     {VK_SPORT, {2574, .2f, 232}, -PI / 2, 0xe8b52c},
+        {VK_SUV, {2546, .2f, 250}, -PI / 2, 0xeee8da},       {VK_MUSCLE, {2574, .2f, 250}, -PI / 2, 0xc8ccd2},
+        {VK_SPORTBIKE, {2560, .2f, 266}, -PI / 2, 0xf4f4f0}, {VK_SPORT, {2820, .2f, -340}, 0, 0x1a1c22},
+    };
+    for (const auto &f : fleet) cars.spawn(f.kind, f.p, f.yaw, VM_PARKED, rgb(f.col));
+  }
+  void collectCrate(int i, vec3 at) {
+    gSand.crateCd[i] = 90.f;
+    gSand.cratesFound++;
+    hero.cash += 250;
+    hero.hp = 1.f;
+    hero.armor = std::min(1.f, hero.armor + .35f);
+    hero.refillArsenal();
+    gSand.nitro = 1.f;
+    fx.burst(at + vec3{0, 1.f, 0}, {0, 6.f, 0}, 34, 9.f, {1.f, .82f, .24f}, 1.f, .14f, Fx::SPARK, 4.f, 1.1f);
+    fx.burst(at + vec3{0, 1.2f, 0}, {0, 4.f, 0}, 18, 6.f, {.25f, .95f, .55f}, .95f, .12f, Fx::SPARK, 3.f, .9f);
+    snd.play(SX_CATCH, .95f, 0, 1.25f);
+    snd.play(SX_RELOAD, .7f, 0, 1.05f);
+    gSand.announce("GOLDEN CRATE  +$250", "ALL WEAPONS REFILLED + FULL NITRO", 0x52e596, 3.0f);
+  }
+  void step(float dt) {
+    gSand.saherFlash = std::max(0.f, gSand.saherFlash - dt * 1.9f);
+    gSand.bannerT = std::max(0.f, gSand.bannerT - dt);
+    gSand.nearMissCd = std::max(0.f, gSand.nearMissCd - dt);
+    if (!gSand.nitroOn) gSand.nitro = std::min(1.f, gSand.nitro + dt * .075f);
+    if (gSand.slowMo) {
+      gSand.focus = std::max(0.f, gSand.focus - dt * .22f);
+      if (gSand.focus <= .01f) gSand.slowMo = false;
+    } else {
+      gSand.focus = std::min(1.f, gSand.focus + dt * .14f);
+    }
+    if (inTahlia(hero.p.x, hero.p.z) || onCauseway(hero.p.x, hero.p.z)) spawnSaudiFleet();
+
+    // 1. Hajwala Drift Scorer, Tafheet Pendulum Switches, 360 Spin & Near Misses
+    if (hero.riding() && hero.veh >= 0 && hero.veh < VEH_MAX && cars.v[hero.veh].on) {
+      Vehicle &c = cars.v[hero.veh];
+      const float sp = len(flat(c.v)), kmh = sp * 3.6f;
+      if (kmh > gSand.topKmh) gSand.topKmh = kmh;
+      const bool onGround = c.contact[0] || c.contact[1] || c.contact[2] || c.contact[3];
+      if (!onGround && sp > 6.f) {
+        float gy = W.ground(c.p.x, c.p.z, c.p.y + .5f).y;
+        if (c.p.y - gy > .65f) gSand.airMeters += sp * dt;
+      }
+      // Near-miss detector at > 70 km/h
+      if (kmh > 70.f && gSand.nearMissCd <= 0.f && onGround) {
+        for (const auto &o : cars.v) {
+          if (!o.on || o.id == c.id) continue;
+          float d = len(flat(o.p - c.p));
+          if (d < 3.6f && d > 1.7f) {
+            gSand.nearMissCd = 1.8f;
+            hero.cash += 40;
+            gSand.nitro = std::min(1.f, gSand.nitro + .20f);
+            snd.play(SX_CATCH, .6f, 0, 1.35f);
+            gSand.announce("NEAR MISS!  +$40", "+20% NITRO BOOST", 0x52e8ff, 1.8f);
+            break;
+          }
+        }
+      }
+      if (hero.mode == PM_CAR) {
+        const float fwdV = dot(c.v, c.fwd());
+        const float signedSlip = wrapPi(atan2f(c.v.z, c.v.x) - c.yaw());
+        const float slip = fabsf(signedSlip);
+        if (c.hitV > 13.f && gSand.driftPts > 40.f) {
+          gSand.driftPts = 0;
+          gSand.driftHold = 0;
+          gSand.driftMult = 1;
+          gSand.driftSide = 0;
+          gSand.driftSpin = 0;
+          gSand.announce("DRIFT WIPED!", "KEEP IT CLEAN TO BANK", 0xff5a4a, 1.6f);
+        } else if (onGround && sp > 8.5f && fwdV > 1.5f && slip > .24f && slip < 1.58f) {
+          gSand.driftPts += sp * slip * 40.f * dt;
+          gSand.driftMeters += sp * dt;
+          gSand.driftTime += dt;
+          gSand.driftHold = 1.6f;
+          gSand.nitro = std::min(1.f, gSand.nitro + dt * .22f);
+          gSand.driftSpin += fabsf(dot(c.w, c.up())) * dt;
+          int side = signedSlip > 0 ? 1 : -1;
+          if (gSand.driftSide != 0 && side != gSand.driftSide && gSand.driftTime > .42f) {
+            gSand.driftMult = std::min(8, gSand.driftMult + 1);
+            gSand.driftTime = 0;
+            gSand.nitro = std::min(1.f, gSand.nitro + .16f);
+            snd.play(SX_CATCH, .75f, 0, 1.0f + gSand.driftMult * .07f);
+            gSand.announce(fmt("TAFHEET SWITCH  x%d", gSand.driftMult), "KEEP SWINGING FOR HIGHER MULTIPLIER", 0xfbb51c, 1.9f);
+          }
+          gSand.driftSide = side;
+          if (gSand.driftSpin > 5.2f) {
+            gSand.driftSpin = 0;
+            gSand.driftPts += 500.f;
+            gSand.driftMult = std::min(8, gSand.driftMult + 1);
+            snd.play(SX_CATCH, .9f, 0, 1.45f);
+            gSand.announce("360 HAJWALA!  +500", "MASSIVE STYLE BONUS", 0x52e596, 2.2f);
+          }
+        } else if (gSand.driftHold > 0.f) {
+          gSand.driftHold -= dt;
+          if (gSand.driftHold <= 0.f) {
+            if (gSand.driftPts >= 80.f) {
+              long banked = (long)(gSand.driftPts * gSand.driftMult);
+              long cashGain = std::min(750L, std::max(25L, banked / 22));
+              gSand.totalDriftPts += banked;
+              if (banked > gSand.bestCombo) gSand.bestCombo = banked;
+              hero.cash += cashGain;
+              sk8.score += banked;
+              gSand.nitro = std::min(1.f, gSand.nitro + .30f);
+              snd.play(SX_CATCH, .85f, 0, 1.15f);
+              gSand.announce(fmt("DRIFT BANKED  +%s", commas(banked).c_str()), fmt("+$%ld CASH  +30%% NITRO", cashGain), 0x52e596, 2.5f);
+            }
+            gSand.driftPts = 0;
+            gSand.driftTime = 0;
+            gSand.driftMult = 1;
+            gSand.driftSide = 0;
+            gSand.driftSpin = 0;
+          }
+        }
+      }
+      // 2. Saher Speed Traps
+      for (int i = 0; i < TRAP_N; i++) {
+        gSand.trapCd[i] = std::max(0.f, gSand.trapCd[i] - dt);
+        if (gSand.trapCd[i] > 0.f || kmh < 110.f) continue;
+        Trap tr = trapAt(i);
+        if (len(flat(hero.p - tr.p)) < 24.f && fabsf(hero.p.y - tr.p.y) < 6.f) {
+          gSand.trapCd[i] = 14.f;
+          gSand.saherFlash = 1.f;
+          gSand.saherHits++;
+          int bonus = (int)clampf((kmh - 80.f) * 1.6f, 50.f, 350.f);
+          hero.cash += bonus;
+          snd.play(SX_SHOT, .55f, 0, 1.85f);
+          if (kmh >= 200.f) {
+            hero.heat = std::max(hero.heat, 1.0f);
+            gSand.announce(fmt("SAHER FLASH!  %.0f KM/H", kmh), fmt("%s  +$%d  HIGHWAY CHASE!", tr.name, bonus), 0xff6b52, 3.2f);
+          } else {
+            gSand.announce(fmt("SAHER FLASH!  %.0f KM/H", kmh), fmt("%s  +$%d SPEED BONUS", tr.name, bonus), 0xfbb51c, 2.8f);
+          }
+        }
+      }
+    } else if (gSand.driftHold > 0.f) {
+      gSand.driftPts = 0;
+      gSand.driftHold = 0;
+      gSand.driftMult = 1;
+      gSand.driftSide = 0;
+    }
+
+    // 3. 12 Golden Supply Crates (touch/drive through OR shoot!)
+    for (int i = 0; i < CRATE_N; i++) {
+      if (gSand.crateCd[i] > 0.f) {
+        gSand.crateCd[i] = std::max(0.f, gSand.crateCd[i] - dt);
+        continue;
+      }
+      vec3 cp = cratePos(i);
+      float d = len(flat(hero.p - cp));
+      if (d < 280.f) gDash.blips.push_back({cp, 0xfbb51c, BI_MONEY, false, "GOLDEN CRATE"});
+      if (d < (hero.riding() ? 4.0f : 2.2f) && fabsf(hero.p.y - cp.y) < 3.5f) {
+        collectCrate(i, cp);
+        continue;
+      }
+      for (const auto &q : player.proj)
+        if (q.on && len(q.p - (cp + vec3{0, 1.1f, 0})) < 2.2f) {
+          collectCrate(i, cp);
+          break;
+        }
+    }
+  }
+  void draw(MB &b, vec3 eye) const {
+    for (int i = 0; i < CRATE_N; i++) {
+      if (gSand.crateCd[i] > 0.f) continue;
+      vec3 cp = cratePos(i);
+      if (len(cp - eye) > 220.f) continue;
+      float bob = 1.05f + .22f * sinf(gTime * 3.2f + i);
+      float ang = gTime * 1.5f + i;
+      b.X = mAt({cp.x, cp.y + bob, cp.z}, ang);
+      b.st = S(0xe8b52c, M_METAL, .28f, 0, .85f);
+      b.box({0, 0, 0}, {.55f, .55f, .55f});
+      b.st = S(0x38e890, M_GLOW, .2f, 1);
+      b.box({0, 0, 0}, {.58f, .12f, .58f});
+      b.box({0, 0, 0}, {.12f, .58f, .58f});
+      b.X = mat4();
+      R.light({cp.x, cp.y + bob + .3f, cp.z}, vec3{1.f, .82f, .30f} * 4.2f, 12.f);
+    }
+    if (gSand.nitroOn && hero.riding() && hero.veh >= 0 && hero.veh < VEH_MAX && cars.v[hero.veh].on) {
+      const Vehicle &c = cars.v[hero.veh];
+      vec3 tail = c.at({-c.s().half.x - .35f, .4f, 0});
+      R.light(tail, vec3{.35f, .86f, 1.f} * 6.f, 10.f);
+    }
+  }
+};
+static SandboxRunner gSandbox;
 
 struct Game {
   enum Mode { TITLE, PLAY, REPLAY, PAUSE } mode = TITLE;
@@ -73642,6 +75990,8 @@ struct Game {
     for (auto &c : R.cs) c = Renderer::Casc();
     R.roofAt = {1e9f, 0, 0};
     R.lastEye = {1e9f, 0, 0};
+    R.hasPrevVP = false;
+    R.envBakeValid = false;
     for (bool &q : R.tqOn) q = false;
     R.gpuMs = 0;
     R.calm = 0;
@@ -73741,6 +76091,7 @@ struct Game {
     else
       front.tally.step(DT);
     missions.step(DT);
+    if (mode == PLAY) gSandbox.step(DT);
     nobodys();
     sane();
     prev = cur;
@@ -73838,6 +76189,11 @@ struct Game {
     }  // M is a grab in the air and the map everywhere else
     if (pressed(K_MUSIC)) snd.button();
     if (pressed(K_HELP)) hud.help = !hud.help;
+    if (pressed(K_T) && mode == PLAY) {
+      gSand.slowMo = !gSand.slowMo;
+      snd.play(SX_TAPE, .6f, 0, gSand.slowMo ? .72f : 1.32f);
+      gSand.announce(gSand.slowMo ? "SLOW-MO ON" : "SLOW-MO OFF", gSand.slowMo ? "CINEMATIC BULLET-TIME" : "BACK TO FULL SPEED", 0xf6c94c, 1.4f);
+    }
     pressed(K_FULL);
     bool cam_ = pressed(K_CAM), pause = pressed(K_PAUSE), rep = pressed(K_REPLAY);
     if (mode == REPLAY) {
@@ -73892,7 +76248,7 @@ struct Game {
         float g = Front::gainOf(front.gain);
         mcam.look(in.mx * g, in.my * (front.invert ? -g : g));
       }
-      if (mode != PAUSE && !was) acc += dt;
+      if (mode != PAUSE && !was) acc += dt * (mode == PLAY && gSand.slowMo ? .38f : 1.f);
       int n = 0;
       while (acc >= DT * .999 && n < 8) {
         tick(mode == PLAY);
@@ -73960,6 +76316,7 @@ struct Game {
     traffic.drawSignals(b, v.eye);
     harbor.draw(b, v);
     missions.draw(b, s, v);
+    gSandbox.draw(b, v.eye);
     R.dyn.upload(m, true);
     fx.emitQuads(v);
     R.render(v, s.pos + vec3{0, .8f, 0}, fb, pw, ph);
@@ -73977,7 +76334,8 @@ static int mapKey(int code) {
       {49, K_OLLIE},      {38, K_KICK},       {40, K_HEEL},      {37, K_SHOVE}, {32, K_TRE},   {34, K_HARD},  {31, K_IMP},   {45, K_INDY},
       {46, K_METHOD},     {6, K_REPLAY},      {8, K_CAM},        {15, K_RESET}, {11, K_MUSIC}, {35, K_PAUSE}, {53, K_PAUSE}, {48, K_HELP},
       {3, K_ENTER},       {5, K_BOARD},       {4, K_HORN},       {14, K_ACT},   {12, K_Q},     {7, K_X},      {9, K_V},      {17, K_T},
-      {18, K_1},          {19, K_2},          {20, K_3},         {21, K_4},     {23, K_5},     {36, K_OK},    {76, K_OK},    {SRC_SHIFT, K_MANUAL},
+      {18, K_1},          {19, K_2},          {20, K_3},         {21, K_4},     {23, K_5},     {22, K_6},     {26, K_7},     {28, K_8},
+      {36, K_OK},         {76, K_OK},         {SRC_SHIFT, K_MANUAL},
       {SRC_CTRL, K_FIRE}, {SRC_LEFT, K_FIRE}, {SRC_RIGHT, K_AIM}};
   for (auto &q : k)
     if (q.first == code) return q.second;
@@ -74087,6 +76445,397 @@ struct Pacer {
 };
 
 #ifndef GAME_TEST
+#ifdef __EMSCRIPTEN__
+// ============================================================================
+//  25. WEBASSEMBLY / WEBGL2 / TOUCH RUNTIME
+// ============================================================================
+namespace WasmApp {
+static EMSCRIPTEN_WEBGL_CONTEXT_HANDLE glCtx = 0;
+static int pw = 1280, ph = 720;
+static int bootStage = 0, farCursor = 0;
+static bool ready = false, isMobile = false;
+static double lastT = 0;
+static bool kbDown[K_COUNT] = {}, btnDown[K_COUNT] = {}, stickDown[K_COUNT] = {};
+
+static void syncKey(int k) {
+  if (k < 0 || k >= K_COUNT) return;
+  bool want = kbDown[k] || btnDown[k] || stickDown[k];
+  if (want && !game.in.down[k]) {
+    game.in.hit[k] = true;
+    game.in.any = true;
+  } else if (!want && game.in.down[k]) {
+    game.in.rel[k] = true;
+  }
+  game.in.down[k] = want;
+}
+static void clearAllInput() {
+  memset(kbDown, 0, sizeof kbDown);
+  memset(btnDown, 0, sizeof btnDown);
+  memset(stickDown, 0, sizeof stickDown);
+  memset(game.in.down, 0, sizeof game.in.down);
+  memset(game.in.hit, 0, sizeof game.in.hit);
+  memset(game.in.rel, 0, sizeof game.in.rel);
+  game.in.mx = game.in.my = 0;
+}
+
+static void bootStep() {
+  switch (bootStage) {
+    case 0:
+      js_on_load_progress(0.06f, "MIXING PAINT");
+      saves.open("");
+      if (!saves.held.begun()) R.gfx.setPreset(isMobile ? 1 : 2);
+      ink.init();
+      R.makeNoise();
+      js_on_load_progress(0.14f, "COMPILING SHADERS");
+      bootStage = 1;
+      break;
+    case 1:
+      R.init([](float k) { js_on_load_progress(0.14f + k * 0.24f, "COMPILING SHADERS"); });
+      js_on_load_progress(0.38f, "BAKING TYPEFACES");
+      bootStage = 2;
+      break;
+    case 2:
+      ui.init();
+      js_on_load_progress(0.45f, "PAINTING MANHATTAN");
+      bootStage = 3;
+      break;
+    case 3:
+      W.initAtlasOnly();
+      js_on_load_progress(0.56f, "BUILDING PROPS");
+      bootStage = 4;
+      break;
+    case 4:
+      W.initPropsAndTiles();
+      farCursor = 0;
+      js_on_load_progress(0.60f, "POURING ASPHALT");
+      bootStage = 5;
+      break;
+    case 5: {
+      bool done = W.initFarBatch(farCursor, 40);
+      float frac = W.tile.empty() ? 1.f : (float)farCursor / (float)W.tile.size();
+      js_on_load_progress(0.60f + 0.18f * frac, "POURING ASPHALT");
+      if (done) bootStage = 6;
+      break;
+    }
+    case 6:
+      chart.init();
+      Kit().puddles();
+      {
+        Mesh m;
+        MB b(&m);
+        buildBoard(b, Kit::tBoard);
+        life.boardMesh.upload(m);
+      }
+      W.stream({-33, 0, -1}, {0, 0, 0}, true);
+      js_on_load_progress(0.84f, "WAXING CARS");
+      bootStage = 7;
+      break;
+    case 7:
+      cars.init();
+      bikeArt.init();
+      helmetArt.init();
+      js_on_load_progress(0.91f, "WAKING EVERYBODY UP");
+      bootStage = 8;
+      break;
+    case 8:
+      life.init();
+      traffic.init();
+      police.init();
+      missions.init();
+      snd.prepare();
+      snd.pumpPrep(25.0);
+      sk8.respawn({-33, 0, -1}, 0);
+      sk8.fade = 1;
+      sk8.animate();
+      for (int i = 0; i < 4; i++) game.tick(false);
+      game.prev = game.cur;
+      cam.snapTo(game.cur);
+      clearAllInput();
+      snd.start();
+      R.budget = isMobile ? 16.5f : 14.5f;
+      lastT = emscripten_get_now();
+      ready = true;
+      bootStage = 9;
+      js_on_load_progress(1.0f, "READY");
+      break;
+  }
+}
+
+static void tickFrame() {
+  if (!ready) {
+    bootStep();
+    return;
+  }
+  double nowMs = emscripten_get_now();
+  float dt = clampf((float)((nowMs - lastT) * 0.001), 0.001f, 0.05f);
+  lastT = nowMs;
+
+  if (!snd.settled()) snd.pumpPrep(4.0);
+
+  if (front.quit) {
+    saves.put(false);
+    front.quit = false;
+    front.title = true;
+    front.page = Front::HOME;
+    front.sel = 0;
+    front.asked = false;
+    game.mode = Game::TITLE;
+    clearAllInput();
+  }
+
+  float maxW = isMobile ? std::min(R.gfx.maxWidth(), 1280.f) : R.gfx.maxWidth();
+  float baseScale = std::min(1.f, maxW / (float)std::max(1, pw));
+  game.frame(dt, 0, pw, ph, baseScale * R.scale);
+}
+}  // namespace WasmApp
+
+extern "C" {
+EMSCRIPTEN_KEEPALIVE void wasm_key(int key, int down, int source) {
+  if (key < 0 || key >= K_COUNT) return;
+  if (source == 1)
+    WasmApp::btnDown[key] = down != 0;
+  else
+    WasmApp::kbDown[key] = down != 0;
+  WasmApp::syncKey(key);
+}
+EMSCRIPTEN_KEEPALIVE void wasm_stick(float x, float y, int steerOnly) {
+  const float dz = 0.24f;
+  WasmApp::stickDown[K_LEFT] = x < -dz;
+  WasmApp::stickDown[K_RIGHT] = x > dz;
+  if (steerOnly) {
+    WasmApp::stickDown[K_UP] = false;
+    WasmApp::stickDown[K_DOWN] = false;
+  } else {
+    WasmApp::stickDown[K_UP] = y < -dz;
+    WasmApp::stickDown[K_DOWN] = y > dz;
+  }
+  WasmApp::syncKey(K_LEFT);
+  WasmApp::syncKey(K_RIGHT);
+  WasmApp::syncKey(K_UP);
+  WasmApp::syncKey(K_DOWN);
+}
+EMSCRIPTEN_KEEPALIVE void wasm_look(float dx, float dy) {
+  game.in.mx += dx;
+  game.in.my += dy;
+}
+EMSCRIPTEN_KEEPALIVE void wasm_pointer(float nx, float ny, int kind) {
+  if (!WasmApp::ready) return;
+  front.point(nx, ny);
+  if (kind == 1) {
+    front.press = true;
+  } else if (kind == 2) {
+    front.click = front.press;
+    front.press = false;
+  } else if (kind == 3) {
+    front.press = false;
+  }
+}
+EMSCRIPTEN_KEEPALIVE void wasm_wheel(float dy) {
+  if (!WasmApp::ready) return;
+  front.wheel += dy;
+}
+EMSCRIPTEN_KEEPALIVE void wasm_resize(int w, int h) {
+  WasmApp::pw = std::max(64, w);
+  WasmApp::ph = std::max(64, h);
+  emscripten_set_canvas_element_size("#canvas", WasmApp::pw, WasmApp::ph);
+}
+EMSCRIPTEN_KEEPALIVE int wasm_state() {
+  int s = (int)game.mode & 3;
+  s |= ((int)hero.mode & 7) << 2;
+  bool isBike = hero.mode == PM_BIKE && hero.veh >= 0 && cars.v[hero.veh].s().cls == VC_BICYCLE;
+  if (isBike) s |= 1 << 5;
+  if (game.mode == Game::PAUSE && front.page == Front::CHART) s |= 1 << 6;
+  if (player.board) s |= 1 << 7;
+  if (player.nearVeh >= 0) s |= 1 << 8;
+  if (WasmApp::ready) s |= 1 << 9;
+  bool air = (hero.mode == PM_BOARD && sk8.st != SK_GROUND) || (hero.mode == PM_BIKE && hero.veh >= 0 && gBikes[hero.veh].mode != BM_ROLL);
+  if (air) s |= 1 << 10;
+  if (hero.mode == PM_BOARD && (sk8.towCan >= 0 || sk8.tow >= 0)) s |= 1 << 11;
+  if (ears.mute) s |= 1 << 12;
+  s |= (R.gfx.quality & 3) << 13;
+  s |= (hero.weapon & 7) << 15;
+  if (gSand.slowMo) s |= 1 << 18;
+  if (inTahlia(hero.p.x, hero.p.z)) s |= 1 << 19;
+  if (gSand.nitroOn) s |= 1 << 20;
+  return s;
+}
+EMSCRIPTEN_KEEPALIVE void wasm_select_weapon(int w) {
+  if (!WasmApp::ready || w < 0 || w >= WP_N) return;
+  hero.ensureArsenal();
+  hero.weapon = w;
+  snd.play(w >= WP_PISTOL ? SX_RELOAD : SX_CATCH, .55f);
+}
+EMSCRIPTEN_KEEPALIVE void wasm_teleport(int spot) {
+  if (!WasmApp::ready) return;
+  struct Dest {
+    vec3 p;
+    float yaw;
+    const char *name;
+  };
+  static const Dest D[] = {
+      {{2560, 0, 224}, -PI / 2, "AL-TAHLIA BLVD"},
+      {{2805, 0, -340}, 0, "HAJWALA DRIFT ARENA"},
+      {{2560, 0, 740}, -PI / 2, "AL-RIYADH DRIFTWAY"},
+      {{-33, 0, -1}, 0, "THE SKATE BLOCK"},
+      {{405, 0, 150}, PI / 2, "TIMES SQUARE"},
+      {{-880, 42.5f, BR_Z}, PI, "HUDSON BRIDGE"},
+  };
+  const int n = (int)(sizeof(D) / sizeof(D[0]));
+  const Dest &d = D[std::max(0, std::min(n - 1, spot))];
+  W.stream(d.p, {0, 0, 0}, true);
+  if (inTahlia(d.p.x, d.p.z)) gSandbox.spawnSaudiFleet();
+  if (hero.riding() && hero.veh >= 0 && hero.veh < VEH_MAX && cars.v[hero.veh].on) {
+    Vehicle &c = cars.v[hero.veh];
+    c.p = d.p + vec3{0, .35f, 0};
+    c.v = c.w = {0, 0, 0};
+    c.q = qaxis({0, 1, 0}, -d.yaw);
+    hero.p = c.p;
+    hero.yaw = d.yaw;
+  } else if (hero.mode == PM_BOARD) {
+    sk8.respawn(d.p, d.yaw);
+    hero.p = sk8.pos;
+    hero.yaw = d.yaw;
+  } else {
+    player.toFoot(d.p, d.yaw);
+  }
+  game.prev = game.cur;
+  cam.snapTo(game.cur);
+  mcam.yaw = d.yaw;
+  hud.dist = -1;
+  hud.distT = 9;
+  hud.streetT = 9;
+  snd.play(SX_TAPE, .65f, 0, 1.25f);
+  gSand.announce(d.name, "FAST TRAVEL COMPLETE", 0xfbb51c, 2.2f);
+}
+EMSCRIPTEN_KEEPALIVE void wasm_spawn_ride(int preset) {
+  if (!WasmApp::ready) return;
+  static const int kinds[] = {VK_SEDAN, VK_SPORT, VK_SUV, VK_MUSCLE, VK_SPORTBIKE};
+  static const unsigned cols[] = {0xf4f2ea, 0xe8b52c, 0xeee8da, 0xc8ccd2, 0xf6f6f2};
+  static const char *names[] = {"PEARL DRIFT V8", "RIYADH VESPER GT", "DESERT PEARL 4X4", "BANDIT 427 MUSCLE", "SHURIKEN 900R"};
+  int k = std::max(0, std::min(4, preset));
+  vec3 fwd = yawDir(hero.yaw);
+  vec3 pos = hero.p + fwd * 5.2f + vec3{0, .35f, 0};
+  pos.y = W.ground(pos.x, pos.z, pos.y + 2.5f).y + .35f;
+  int id = cars.spawn(kinds[k], pos, hero.yaw, VM_PARKED, rgb(cols[k]));
+  if (id >= 0) {
+    gSand.nitro = 1.f;
+    snd.play(SX_DOOR, .8f, 0, 1.15f);
+    gSand.announce(names[k], "DELIVERED AHEAD  -  FULL NITRO", 0x52e596, 2.4f);
+  }
+}
+EMSCRIPTEN_KEEPALIVE void wasm_set_vibe(int v) {
+  if (!WasmApp::ready) return;
+  if (v == 0) {
+    gEnv.hour = 17.55f;
+    gEnv.rain = gEnv.wet = 0;
+    front.sky = 0;
+    gSand.announce("GOLDEN SUNSET", "WARM RIYADH EVENING", 0xfbb51c, 2.f);
+  } else if (v == 1) {
+    gEnv.hour = 22.4f;
+    gEnv.rain = gEnv.wet = 0;
+    front.sky = 0;
+    gSand.announce("RIYADH NEON NIGHT", "FLOODLIGHTS & NIGHT DRIFT", 0x52e8ff, 2.f);
+  } else if (v == 2) {
+    gEnv.hour = 12.8f;
+    gEnv.rain = gEnv.wet = 0;
+    front.sky = 0;
+    gSand.announce("DESERT NOON", "BRIGHT CLEAR SKIES", 0xf5d68a, 2.f);
+  } else {
+    gEnv.hour = 21.2f;
+    gEnv.rain = .75f;
+    gEnv.wet = .92f;
+    front.sky = 2;
+    gSand.announce("MIDNIGHT RAIN", "WET REFLECTIONS & SLIPPERY DRIFT", 0x86c8ff, 2.f);
+  }
+  R.envBakeValid = false;
+}
+EMSCRIPTEN_KEEPALIVE void wasm_toggle_slowmo() {
+  if (!WasmApp::ready) return;
+  gSand.slowMo = !gSand.slowMo;
+  snd.play(SX_TAPE, .6f, 0, gSand.slowMo ? .72f : 1.32f);
+  gSand.announce(gSand.slowMo ? "SLOW-MO ON" : "SLOW-MO OFF", gSand.slowMo ? "CINEMATIC BULLET-TIME" : "FULL SPEED", 0xf6c94c, 1.5f);
+}
+EMSCRIPTEN_KEEPALIVE void wasm_award_cash(int amt) {
+  if (!WasmApp::ready || amt <= 0) return;
+  hero.cash += amt;
+  snd.play(SX_CATCH, .9f, 0, 1.3f);
+  gSand.announce(fmt("DAILY CONTRACT  +$%d", amt), "REWARD CREDITED", 0x52e596, 2.6f);
+}
+EMSCRIPTEN_KEEPALIVE void wasm_refill_ammo() {
+  if (!WasmApp::ready) return;
+  hero.refillArsenal();
+  hero.hp = 1.f;
+  hero.armor = 1.f;
+  gSand.nitro = 1.f;
+  snd.play(SX_RELOAD, .8f, 0, 1.1f);
+  gSand.announce("ARSENAL RESTOCKED", "ALL 8 WEAPONS + FULL NITRO", 0x52e596, 2.2f);
+}
+EMSCRIPTEN_KEEPALIVE int wasm_get_stat(int id) {
+  switch (id) {
+    case 0: return (int)std::min(2000000000L, gSand.totalDriftPts);
+    case 1: return (int)gSand.driftMeters;
+    case 2: return (int)gSand.topKmh;
+    case 3: return gSand.blasts;
+    case 4: return gSand.cratesFound;
+    case 5: return (int)std::min(2000000000L, gSand.bestCombo);
+    case 6: return (int)gSand.airMeters;
+    case 7: return (int)(gSand.nitro * 100.f);
+    case 8: return gSand.saherHits;
+    default: return 0;
+  }
+}
+EMSCRIPTEN_KEEPALIVE void wasm_audio_pull(float *L, float *R_, int n) {
+  if (!WasmApp::ready || !L || !R_ || n <= 0) {
+    if (L && n > 0) memset(L, 0, (size_t)n * sizeof(float));
+    if (R_ && n > 0) memset(R_, 0, (size_t)n * sizeof(float));
+    return;
+  }
+  snd.Mixer::render(L, R_, n);
+}
+EMSCRIPTEN_KEEPALIVE void wasm_set_quality(int q) {
+  R.gfx.setPreset(q);
+  R.envBakeValid = false;
+}
+EMSCRIPTEN_KEEPALIVE void wasm_toggle_mute() { ears.mute = !ears.mute; }
+EMSCRIPTEN_KEEPALIVE void wasm_set_mobile(int m) { WasmApp::isMobile = m != 0; }
+EMSCRIPTEN_KEEPALIVE void wasm_set_touch_ui(int on) { gWasmTouchUi = on != 0; }
+EMSCRIPTEN_KEEPALIVE void wasm_release_all() { WasmApp::clearAllInput(); }
+}
+
+int main() {
+  EmscriptenWebGLContextAttributes a;
+  emscripten_webgl_init_context_attributes(&a);
+  a.majorVersion = 2;
+  a.minorVersion = 0;
+  a.alpha = EM_FALSE;
+  a.depth = EM_FALSE;
+  a.stencil = EM_FALSE;
+  a.antialias = EM_FALSE;
+  a.preserveDrawingBuffer = EM_FALSE;
+  a.powerPreference = EM_WEBGL_POWER_PREFERENCE_HIGH_PERFORMANCE;
+  WasmApp::glCtx = emscripten_webgl_create_context("#canvas", &a);
+  if (WasmApp::glCtx <= 0) {
+    js_on_load_progress(-1.f, "WebGL2 context unavailable on this browser.");
+    return 1;
+  }
+  emscripten_webgl_make_context_current(WasmApp::glCtx);
+  gWasmFloatRT = emscripten_webgl_enable_extension(WasmApp::glCtx, "EXT_color_buffer_float") != 0;
+  gWasmHalfFloatRT = emscripten_webgl_enable_extension(WasmApp::glCtx, "EXT_color_buffer_half_float") != 0;
+  gWasmAniso = emscripten_webgl_enable_extension(WasmApp::glCtx, "EXT_texture_filter_anisotropic") != 0;
+  if (gWasmAniso) glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &gWasmMaxAniso);
+  emscripten_webgl_enable_extension(WasmApp::glCtx, "OES_texture_float_linear");
+
+  double cw = 1280, ch = 720;
+  emscripten_get_element_css_size("#canvas", &cw, &ch);
+  double dpr = std::min(2.0, emscripten_get_device_pixel_ratio());
+  WasmApp::isMobile = (cw <= 900 || EM_ASM_INT({ return ('ontouchstart' in window || navigator.maxTouchPoints > 0) ? 1 : 0; }) != 0);
+  WasmApp::pw = std::max(320, (int)(cw * dpr));
+  WasmApp::ph = std::max(240, (int)(ch * dpr));
+  emscripten_set_canvas_element_size("#canvas", WasmApp::pw, WasmApp::ph);
+  emscripten_set_main_loop(WasmApp::tickFrame, 0, 0);
+  return 0;
+}
+#else
 // ---- Cocoa, spoken through the Objective-C runtime --------------------------
 template <class Ret, class... A>
 static Ret msg(id o, const char *s, A... a) {
@@ -74391,12 +77140,15 @@ struct Window {
   void place() {
     const CGRect b = toBacking(view, msgRect(view, "bounds"));
     const int w = std::max(1, (int)b.size.width), h = std::max(1, (int)b.size.height);
-    if (!fresh && w == pw && h == ph) return;
+    if (!fresh && w == pw && h == ph) {
+      scale = std::min(1.f, R.gfx.maxWidth() / pw);
+      return;
+    }
     fresh = false;
     pw = w;
     ph = h;
     msg<void>(ctx, "update");
-    scale = std::min(1.f, 1700.f / pw);
+    scale = std::min(1.f, R.gfx.maxWidth() / pw);
     id s = msg<id>(win, "screen");
     double hz = 0;
     if (can(s, "maximumFramesPerSecond")) hz = (double)msg<long>(s, "maximumFramesPerSecond");
@@ -74534,4 +77286,5 @@ int main() {
   msg<void>(pool, "drain");
   return 0;
 }
+#endif
 #endif

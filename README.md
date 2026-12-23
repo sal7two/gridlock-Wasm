@@ -1,30 +1,49 @@
 # GRIDLOCK '02
 
-New York City, fall 2002. Skate through Hell’s Kitchen, take a cab through Midtown, or cross the bridge into New Jersey. There are twelve jobs to play through and a whole city to explore between them.
+New York City, fall 2002. Skate through Hell’s Kitchen, take a cab through Midtown, cross the bridge into New Jersey, or head east over the causeways to the Al-Tahlia drift district. There are twelve jobs to play through and a whole city to explore between them.
 
 <p align="center">
   <a href="hells-kitchen.jpg"><img src="hells-kitchen.jpg" width="49%" alt="Skating toward a block party in Hell’s Kitchen"></a>
   <a href="midtown.jpg"><img src="midtown.jpg" width="49%" alt="Driving a yellow cab through Midtown at dusk"></a>
 </p>
 
-This is the game from Bijan Bowen’s Claude Opus 5.6 test. The entire game lives in [`gridlock.cpp`](gridlock.cpp). It generates the streets, vehicles, people, sound effects and music at startup.
+The original game is from Bijan Bowen’s Claude Opus 5.6 test: [OminousIndustries/gridlock-02](https://github.com/OminousIndustries/gridlock-02). This fork runs it in the browser, on desktop and phones, and adds to the city. The whole game still lives in one file, [`src/gridlock.cpp`](src/gridlock.cpp), which generates the streets, vehicles, people, sound effects and music at startup.
 
-## Run it on macOS
+## What this fork adds
 
-You’ll need Apple’s Command Line Tools. If you don’t have them, run `xcode-select --install` in Terminal first.
+- **Browser version:** WebAssembly and WebGL2, with touch controls. It installs as an app and works offline.
+- **Al-Tahlia, a Riyadh-inspired drift district** across the East River: the Riyadh Driftway, Al-Tahlia Blvd, palm-fountain roundabouts, the Al-Mamlaka sky-bridge tower and the Hajwala Arena.
+- **Drift scoring**, nitro, Saher speed cameras and golden supply crates.
+- **Eight weapons:** fists, bat, pistol, SMG, shotgun, RPG, pulse cannon and bouncing grenades.
+- **Daily contracts**, fast travel, call a ride, slow motion, and time-of-day and weather presets.
+- **Rendering:** image-based lighting, cascaded shadows, ambient occlusion, bloom and motion blur.
 
-Choose **Code → Download ZIP**, unzip the folder, then open Terminal in the folder containing `gridlock.cpp` and run
+## Play it
+
+A compiled copy is in `web/`, so you only need Python 3:
 
 ```sh
-clang++ -std=c++17 -O2 gridlock.cpp -o gridlock \
-  -framework Cocoa -framework OpenGL -framework CoreText \
-  -framework CoreGraphics -framework AudioToolbox
+python3 web/serve.py
+```
+
+Then open <http://127.0.0.1:8080/>. Any static web host works too: upload the `web/` folder.
+
+## Build it
+
+For the browser, install [Emscripten](https://emscripten.org/) and run
+
+```sh
+./build.sh wasm
+```
+
+For macOS, install Apple’s Command Line Tools (`xcode-select --install`) and run
+
+```sh
+./build.sh macos
 ./gridlock
 ```
 
-The game uses macOS frameworks and needs no extra assets or libraries.
-
-## First ride
+## Controls
 
 Press **G** to grab your skateboard, **W** to push and **Space** to ollie. Land a trick or wreck a car, then hit **Z** to watch the replay.
 
@@ -35,11 +54,13 @@ Press **G** to grab your skateboard, **W** to push and **Space** to ollie. Land 
 | F | Get in or out of a vehicle |
 | G | Get on or off the skateboard |
 | Space | Jump, ollie, hop or use the handbrake |
-| Shift | Sprint, manual or wheelie |
+| Shift | Sprint, manual, wheelie or nitro |
 | E | Talk, buy something or answer the phone |
+| 1 to 8 | Choose a weapon |
+| T | Slow motion |
 | M | Open the city map |
 | Z | Replay the last trick, stunt or crash |
 | Tab | Show all controls |
 | Esc | Pause |
 
-Progress is saved in `~/Library/Application Support/GRIDLOCK 02/save.txt`.
+On macOS, progress is saved in `~/Library/Application Support/GRIDLOCK 02/save.txt`.

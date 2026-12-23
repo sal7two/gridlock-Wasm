@@ -1,0 +1,2049 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f0d13">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <title>GRIDLOCK '02</title>
+  <style>
+    :root {
+      --bg: #0f0d13;
+      --surface: #14131a;
+      --surface-scrim: rgba(20, 19, 26, 0.91);
+      --elev: #1e1c26;
+      --ink: #f7f0de;
+      --ink-muted: #d2cbb9;
+      --border: #a69f8e;
+      --border-dim: #8d8676;
+      --accent: #fbb51c;
+      --accent-ink: #0f0d13;
+      --nitro: #52e8ff;
+      --nitro-ink: #0f0d13;
+      --ok: #52e596;
+      --danger: #c92814;
+      --danger-ink: #ffffff;
+      --danger-text: #ff8775;
+      --font-display: "Arial Narrow", "Helvetica Neue", Helvetica, Arial, sans-serif;
+      --font-ui: "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --safe-top: env(safe-area-inset-top, 0px);
+      --safe-right: env(safe-area-inset-right, 0px);
+      --safe-bottom: env(safe-area-inset-bottom, 0px);
+      --safe-left: env(safe-area-inset-left, 0px);
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-ui);
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    a[href],
+    button:not(:disabled),
+    input:not(:disabled),
+    select:not(:disabled),
+    summary,
+    [role="button"]:not([aria-disabled="true"]) {
+      cursor: pointer;
+    }
+
+    button:disabled,
+    [aria-disabled="true"] {
+      cursor: not-allowed;
+      opacity: 0.55;
+    }
+
+    button:focus-visible,
+    a:focus-visible,
+    [tabindex]:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .is-hidden {
+      display: none !important;
+    }
+
+    main#stage {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    #canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+      background: var(--bg);
+    }
+
+    /* Compact centered top utility strip (stays clear of top-left Radar and top-right Cash/Weapon HUD) */
+    header#top-rail {
+      position: absolute;
+      top: calc(8px + var(--safe-top));
+      left: 50%;
+      transform: translateX(-50%);
+      max-width: calc(100% - 16px - var(--safe-left) - var(--safe-right));
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      pointer-events: none;
+      z-index: 25;
+    }
+
+    .rail-btn {
+      pointer-events: auto;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      min-width: 44px;
+      min-height: 44px;
+      padding: 0 10px;
+      border: 2px solid var(--border);
+      border-radius: 6px;
+      background: var(--surface-scrim);
+      color: var(--ink);
+      font-family: var(--font-display);
+      font-size: clamp(0.76rem, 2vw, 0.88rem);
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      line-height: 1;
+      touch-action: manipulation;
+      white-space: nowrap;
+    }
+
+    .rail-btn.is-icon-only {
+      padding: 0;
+      width: 44px;
+    }
+
+    .rail-btn:hover {
+      background: var(--elev);
+      border-color: var(--ink);
+    }
+
+    .rail-btn:active,
+    .rail-btn.is-pressed,
+    .rail-btn[aria-pressed="true"],
+    .rail-btn[aria-expanded="true"] {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-ink);
+    }
+
+    .rail-btn.is-ok {
+      border-color: var(--ok);
+      color: var(--ok);
+    }
+
+    .rail-btn.is-alert {
+      border-color: var(--danger);
+      background: var(--danger);
+      color: var(--danger-ink);
+    }
+
+    .rail-btn svg {
+      width: 16px;
+      height: 16px;
+      flex-shrink: 0;
+    }
+
+    .daily-badge {
+      font-family: var(--font-mono);
+      font-size: 0.78em;
+      font-variant-numeric: tabular-nums;
+    }
+
+    @media (max-width: 820px) {
+      #top-rail .rail-btn:not(.is-icon-only) svg {
+        display: none;
+      }
+      #top-rail .rail-btn:not(.is-icon-only) {
+        padding: 0 9px;
+      }
+    }
+
+    @media (max-width: 420px) {
+      header#top-rail {
+        gap: 4px;
+      }
+      #top-rail .rail-btn:not(.is-icon-only) {
+        padding: 0 7px;
+        font-size: 0.74rem;
+      }
+    }
+
+    /* Tools Drawer Popover */
+    #more-menu {
+      position: absolute;
+      top: calc(56px + var(--safe-top));
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      width: min(420px, calc(100% - 20px - var(--safe-left) - var(--safe-right)));
+      max-height: calc(100% - 68px - var(--safe-top) - var(--safe-bottom));
+      overflow-y: auto;
+      padding: 12px;
+      border: 2px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      z-index: 28;
+    }
+
+    .tool-group-title {
+      margin: 0 0 6px;
+      font-family: var(--font-display);
+      font-size: 0.78rem;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent);
+    }
+
+    .tool-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .tool-row .rail-btn {
+      flex: 1 1 auto;
+      min-height: 44px;
+      padding: 0 10px;
+    }
+
+    /* Touch HUD overlay */
+    #touch-layer {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 15;
+    }
+
+    /* Left thumb zone: analog stick + sprint / nitro / flip / rear */
+    #stick-zone {
+      position: absolute;
+      left: calc(12px + var(--safe-left));
+      bottom: calc(12px + var(--safe-bottom));
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 8px;
+      pointer-events: none;
+    }
+
+    .stick-aux-row {
+      display: flex;
+      gap: 6px;
+      pointer-events: none;
+    }
+
+    #stick-base {
+      pointer-events: auto;
+      position: relative;
+      width: clamp(110px, 24vw, 134px);
+      height: clamp(110px, 24vw, 134px);
+      border-radius: 50%;
+      border: 2px solid var(--border);
+      background: var(--surface-scrim);
+      touch-action: none;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    #stick-base::before {
+      content: "";
+      position: absolute;
+      inset: 12px;
+      border-radius: 50%;
+      border: 1px dashed var(--border-dim);
+      pointer-events: none;
+    }
+
+    #stick-base.is-active {
+      border-color: var(--accent);
+    }
+
+    #stick-knob {
+      width: 48px;
+      height: 48px;
+      border-radius: 50%;
+      border: 2px solid var(--accent);
+      background: var(--elev);
+      color: var(--ink);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--font-display);
+      font-size: 0.72rem;
+      font-weight: 800;
+      letter-spacing: 0.06em;
+      transform: translate3d(0, 0, 0);
+      pointer-events: none;
+    }
+
+    #stick-base.is-active #stick-knob {
+      background: var(--accent);
+      color: var(--accent-ink);
+    }
+
+    /* Right thumb action cluster */
+    #action-zone {
+      position: absolute;
+      right: calc(12px + var(--safe-right));
+      bottom: calc(12px + var(--safe-bottom));
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 8px;
+      max-width: min(60%, 330px);
+      pointer-events: none;
+    }
+
+    .act-row {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      flex-wrap: wrap;
+      gap: 6px;
+      pointer-events: none;
+    }
+
+    .pad-btn {
+      pointer-events: auto;
+      display: inline-flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-width: 50px;
+      min-height: 46px;
+      padding: 5px 9px;
+      border: 2px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface-scrim);
+      color: var(--ink);
+      font-family: var(--font-display);
+      font-size: clamp(0.74rem, 2vw, 0.86rem);
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      line-height: 1.05;
+      touch-action: none;
+    }
+
+    .pad-btn.is-primary {
+      min-width: 66px;
+      min-height: 58px;
+      border-color: var(--accent);
+      background: var(--accent);
+      color: var(--accent-ink);
+      font-size: clamp(0.86rem, 2.4vw, 0.98rem);
+    }
+
+    .pad-btn.is-danger {
+      min-width: 58px;
+      min-height: 52px;
+      border-color: var(--danger);
+      background: var(--danger);
+      color: var(--danger-ink);
+    }
+
+    .pad-btn.is-nitro {
+      border-color: var(--nitro);
+      color: var(--nitro);
+    }
+
+    .pad-btn.is-nitro.is-pressed,
+    .pad-btn.is-nitro:active {
+      background: var(--nitro);
+      border-color: var(--nitro);
+      color: var(--nitro-ink);
+    }
+
+    .pad-btn.is-context {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .pad-btn.is-pressed,
+    .pad-btn:active {
+      background: var(--ink);
+      border-color: var(--ink);
+      color: var(--bg);
+    }
+
+    .pad-btn.is-primary.is-pressed,
+    .pad-btn.is-primary:active {
+      background: var(--ink);
+      border-color: var(--accent);
+      color: var(--bg);
+    }
+
+    /* Compact mobile landscape layout (fits cleanly inside ~330px-440px browser viewports with URL bars) */
+    @media (max-height: 460px) {
+      header#top-rail {
+        top: calc(6px + var(--safe-top));
+      }
+      #stick-zone {
+        left: calc(10px + var(--safe-left));
+        bottom: calc(8px + var(--safe-bottom));
+        gap: 5px;
+      }
+      #stick-base {
+        width: 100px;
+        height: 100px;
+      }
+      #stick-knob {
+        width: 44px;
+        height: 44px;
+        font-size: 0.68rem;
+      }
+      #action-zone {
+        right: calc(10px + var(--safe-right));
+        bottom: calc(8px + var(--safe-bottom));
+        gap: 5px;
+      }
+      .act-row,
+      .stick-aux-row {
+        gap: 5px;
+      }
+      .pad-btn {
+        min-width: 46px;
+        min-height: 44px;
+        padding: 4px 8px;
+        font-size: 0.74rem;
+      }
+      .pad-btn.is-primary {
+        min-width: 60px;
+        min-height: 48px;
+        font-size: 0.84rem;
+      }
+      .pad-btn.is-danger {
+        min-width: 54px;
+        min-height: 46px;
+      }
+      #context-bar {
+        right: calc(10px + var(--safe-right));
+        bottom: calc(8px + var(--safe-bottom));
+        gap: 6px;
+      }
+    }
+
+    /* Map and replay floating bar */
+    #context-bar {
+      position: absolute;
+      right: calc(12px + var(--safe-right));
+      bottom: calc(12px + var(--safe-bottom));
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 8px;
+      pointer-events: none;
+      z-index: 22;
+    }
+
+    /* Loading and Error Screen */
+    #boot-screen {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: calc(16px + var(--safe-top)) calc(16px + var(--safe-right)) calc(16px + var(--safe-bottom)) calc(16px + var(--safe-left));
+      background: var(--bg);
+      z-index: 40;
+    }
+
+    .boot-card {
+      width: min(520px, 100%);
+      padding: clamp(18px, 4vw, 30px);
+      border: 2px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+    }
+
+    .boot-brand {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      margin: 0;
+      font-family: var(--font-display);
+      font-size: clamp(2rem, 8vw, 3.2rem);
+      font-weight: 900;
+      letter-spacing: 0.04em;
+      line-height: 1;
+      color: var(--accent);
+    }
+
+    .boot-brand span {
+      color: var(--ink);
+      font-style: italic;
+      font-size: 0.72em;
+    }
+
+    .checker-rule {
+      height: 8px;
+      margin: 12px 0 16px;
+      background-image:
+        linear-gradient(45deg, var(--accent) 25%, transparent 25%),
+        linear-gradient(-45deg, var(--accent) 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, var(--accent) 75%),
+        linear-gradient(-45deg, transparent 75%, var(--accent) 75%);
+      background-size: 16px 16px;
+      background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+      border-top: 1px solid var(--border-dim);
+      border-bottom: 1px solid var(--border-dim);
+    }
+
+    .boot-sub {
+      margin: 0 0 16px;
+      font-size: clamp(0.9rem, 2.5vw, 1rem);
+      line-height: 1.45;
+      color: var(--ink-muted);
+    }
+
+    .progress-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+      margin-bottom: 8px;
+      font-family: var(--font-display);
+      font-size: 0.92rem;
+      font-weight: 800;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--ink);
+    }
+
+    .progress-pct {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--accent);
+    }
+
+    .progress-track {
+      width: 100%;
+      height: 14px;
+      border: 2px solid var(--border);
+      border-radius: 4px;
+      background: var(--bg);
+      overflow: hidden;
+    }
+
+    .progress-fill {
+      width: 4%;
+      height: 100%;
+      background: var(--accent);
+      transition: width 140ms ease-out;
+    }
+
+    #boot-error {
+      margin-top: 16px;
+      padding: 14px;
+      border: 2px solid var(--danger);
+      border-radius: 6px;
+      background: var(--bg);
+    }
+
+    #boot-error h2 {
+      margin: 0 0 6px;
+      font-family: var(--font-display);
+      font-size: 1.05rem;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--danger-text);
+    }
+
+    #boot-error p {
+      margin: 0 0 12px;
+      font-size: 0.92rem;
+      line-height: 1.45;
+      color: var(--ink);
+    }
+
+    /* Shared Modal Backdrop (Controls & Daily Contracts) */
+    .modal-backdrop {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: calc(12px + var(--safe-top)) calc(12px + var(--safe-right)) calc(12px + var(--safe-bottom)) calc(12px + var(--safe-left));
+      background: rgba(15, 13, 19, 0.84);
+      z-index: 35;
+    }
+
+    .modal-dialog {
+      width: min(640px, 100%);
+      max-height: calc(100% - 8px);
+      overflow-y: auto;
+      padding: clamp(16px, 3vw, 24px);
+      border: 2px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      color: var(--ink);
+    }
+
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+
+    .modal-head h2 {
+      margin: 0;
+      font-family: var(--font-display);
+      font-size: clamp(1.2rem, 4vw, 1.55rem);
+      font-weight: 900;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--accent);
+    }
+
+    .daily-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 12px;
+      font-size: 0.88rem;
+      color: var(--ink-muted);
+    }
+
+    .daily-streak {
+      font-family: var(--font-mono);
+      font-weight: 700;
+      color: var(--ok);
+    }
+
+    .contract-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .contract-card {
+      padding: 12px;
+      border: 1px solid var(--border-dim);
+      border-radius: 6px;
+      background: var(--elev);
+    }
+
+    .contract-card.is-done {
+      border-color: var(--ok);
+    }
+
+    .contract-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 4px;
+    }
+
+    .contract-title {
+      font-family: var(--font-display);
+      font-size: 1rem;
+      font-weight: 800;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      color: var(--ink);
+    }
+
+    .contract-reward {
+      font-family: var(--font-mono);
+      font-size: 0.86rem;
+      font-weight: 700;
+      color: var(--accent);
+    }
+
+    .contract-card.is-done .contract-reward {
+      color: var(--ok);
+    }
+
+    .contract-desc {
+      margin: 0 0 8px;
+      font-size: 0.86rem;
+      color: var(--ink-muted);
+    }
+
+    .contract-bar-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .contract-bar {
+      flex: 1;
+      height: 10px;
+      border-radius: 4px;
+      background: var(--bg);
+      border: 1px solid var(--border-dim);
+      overflow: hidden;
+    }
+
+    .contract-fill {
+      height: 100%;
+      background: var(--accent);
+      width: 0%;
+    }
+
+    .contract-card.is-done .contract-fill {
+      background: var(--ok);
+    }
+
+    .contract-stat {
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+      min-width: 72px;
+      text-align: right;
+    }
+
+    .daily-foot {
+      margin-top: 12px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-top: 10px;
+      border-top: 1px solid rgba(166, 159, 142, 0.25);
+      font-size: 0.86rem;
+      color: var(--ink-muted);
+    }
+
+    .help-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+      margin-top: 12px;
+    }
+
+    .help-section {
+      padding: 12px;
+      border: 1px solid var(--border-dim);
+      border-radius: 6px;
+      background: var(--elev);
+    }
+
+    .help-section h3 {
+      margin: 0 0 8px;
+      font-family: var(--font-display);
+      font-size: 0.94rem;
+      font-weight: 800;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: var(--accent);
+    }
+
+    .help-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 0.86rem;
+      line-height: 1.4;
+      color: var(--ink);
+    }
+
+    .help-list li {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      border-bottom: 1px solid rgba(166, 159, 142, 0.25);
+      padding-bottom: 4px;
+    }
+
+    .help-list li:last-child {
+      border-bottom: 0;
+      padding-bottom: 0;
+    }
+
+    .kbd {
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      font-weight: 700;
+      color: var(--accent);
+      white-space: nowrap;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .progress-fill {
+        transition: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main id="stage">
+    <canvas id="canvas" aria-label="GRIDLOCK '02 game viewport"></canvas>
+
+    <!-- Loading & Error Overlay -->
+    <section id="boot-screen" aria-label="Game loader">
+      <div class="boot-card">
+        <h1 class="boot-brand">GRIDLOCK <span>'02</span></h1>
+        <div class="checker-rule" aria-hidden="true"></div>
+        <p class="boot-sub">Manhattan and Al-Tahlia Saudi Drift District in WebGL2 and WebAssembly. Tap or click once ready to enable sound.</p>
+
+        <div id="boot-progress-wrap">
+          <div class="progress-row">
+            <span id="boot-stage" aria-live="polite">DOWNLOADING ENGINE</span>
+            <span id="boot-pct" class="progress-pct">0%</span>
+          </div>
+          <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-labelledby="boot-stage" id="boot-bar-role">
+            <div class="progress-fill" id="boot-fill"></div>
+          </div>
+        </div>
+
+        <div id="boot-error" class="is-hidden" role="alert">
+          <h2>Unable to start WebGL2</h2>
+          <p id="boot-error-msg">Your browser could not initialize WebGL2 or fetch the WebAssembly module.</p>
+          <button type="button" class="rail-btn" id="btn-reload">Reload page</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Compact Centered Top Bar -->
+    <header id="top-rail" class="is-hidden" aria-label="Game controls">
+      <button type="button" class="rail-btn" id="btn-pause" aria-label="Pause or menu">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="4" width="5" height="16" rx="1"/><rect x="14" y="4" width="5" height="16" rx="1"/></svg>
+        <span>Menu</span>
+      </button>
+      <button type="button" class="rail-btn" id="btn-map" aria-label="Open city map">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/></svg>
+        <span>Map</span>
+      </button>
+      <button type="button" class="rail-btn" id="btn-daily" aria-label="Daily contracts">
+        <span>Daily</span>
+        <span class="daily-badge" id="daily-badge">0/3</span>
+      </button>
+      <button type="button" class="rail-btn is-icon-only" id="btn-audio" aria-label="Toggle sound" aria-pressed="false" title="Sound">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>
+      </button>
+      <button type="button" class="rail-btn" id="btn-more" aria-label="Tools, travel and rides" aria-expanded="false" aria-controls="more-menu">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.2"/><circle cx="12" cy="12" r="2.2"/><circle cx="19" cy="12" r="2.2"/></svg>
+        <span>Tools</span>
+      </button>
+    </header>
+
+    <!-- Tools, Fast Travel, Call Ride & Vibe Drawer -->
+    <nav id="more-menu" class="is-hidden" aria-label="Tools, travel and rides">
+      <div>
+        <p class="tool-group-title">Fast Travel</p>
+        <div class="tool-row">
+          <button type="button" class="rail-btn" data-tp="0">Al-Tahlia Blvd</button>
+          <button type="button" class="rail-btn" data-tp="1">Hajwala Arena</button>
+          <button type="button" class="rail-btn" data-tp="2">Riyadh Driftway</button>
+          <button type="button" class="rail-btn" data-tp="3">Skate Block</button>
+          <button type="button" class="rail-btn" data-tp="4">Times Sq</button>
+          <button type="button" class="rail-btn" data-tp="5">Bridge</button>
+        </div>
+      </div>
+      <div>
+        <p class="tool-group-title">Call Ride (Ahead)</p>
+        <div class="tool-row">
+          <button type="button" class="rail-btn" data-ride="0">Drift V8</button>
+          <button type="button" class="rail-btn" data-ride="1">Supercar</button>
+          <button type="button" class="rail-btn" data-ride="2">Desert 4x4</button>
+          <button type="button" class="rail-btn" data-ride="3">Muscle V8</button>
+          <button type="button" class="rail-btn" data-ride="4">Superbike</button>
+        </div>
+      </div>
+      <div>
+        <p class="tool-group-title">Vibe and Toybox</p>
+        <div class="tool-row">
+          <button type="button" class="rail-btn" data-vibe="0">Sunset</button>
+          <button type="button" class="rail-btn" data-vibe="1">Riyadh Night</button>
+          <button type="button" class="rail-btn" data-vibe="2">Desert Noon</button>
+          <button type="button" class="rail-btn" data-vibe="3">Rain</button>
+          <button type="button" class="rail-btn" id="btn-slowmo" aria-pressed="false">Slow-Mo</button>
+          <button type="button" class="rail-btn" id="btn-refill">Refill Ammo</button>
+        </div>
+      </div>
+      <div>
+        <p class="tool-group-title">View and Controls</p>
+        <div class="tool-row">
+          <button type="button" class="rail-btn" id="btn-touch" aria-pressed="false">Touch Pad</button>
+          <button type="button" class="rail-btn" id="btn-cam">Camera</button>
+          <button type="button" class="rail-btn" id="btn-radio">Radio</button>
+          <button type="button" class="rail-btn" id="btn-help">Controls</button>
+          <button type="button" class="rail-btn" id="btn-install">Install App</button>
+          <button type="button" class="rail-btn" id="btn-full">Fullscreen</button>
+        </div>
+      </div>
+    </nav>
+
+    <!-- Touch Gameplay Deck -->
+    <div id="touch-layer" class="is-hidden" aria-label="Touch gameplay controls">
+      <div id="stick-zone">
+        <div class="stick-aux-row">
+          <button type="button" class="pad-btn" id="pad-shift" data-key="13">Sprint</button>
+          <button type="button" class="pad-btn is-hidden" id="pad-flip" data-key="16">Flip</button>
+          <button type="button" class="pad-btn is-hidden" id="pad-rear" data-key="27">Rear</button>
+        </div>
+        <div id="stick-base" role="application" aria-label="Movement and steering stick">
+          <div id="stick-knob">MOVE</div>
+        </div>
+      </div>
+
+      <div id="action-zone">
+        <div class="act-row" id="act-row-top">
+          <button type="button" class="pad-btn" id="pad-enter" data-key="21">Car</button>
+          <button type="button" class="pad-btn" id="pad-board" data-key="22">Board</button>
+          <button type="button" class="pad-btn" id="pad-act" data-key="24">Act</button>
+          <button type="button" class="pad-btn" id="pad-weap">Fist</button>
+          <button type="button" class="pad-btn is-hidden" id="pad-horn" data-key="23">Horn</button>
+          <button type="button" class="pad-btn is-hidden" id="pad-replay" data-key="14">Replay</button>
+        </div>
+
+        <div class="act-row" id="act-row-mid">
+          <button type="button" class="pad-btn" id="pad-crouch" data-key="26">Crouch</button>
+          <button type="button" class="pad-btn" id="pad-aim" data-key="36">Aim</button>
+          <button type="button" class="pad-btn is-hidden" id="pad-kick" data-key="5">Kick</button>
+          <button type="button" class="pad-btn is-hidden" id="pad-heel" data-key="6">Heel</button>
+          <button type="button" class="pad-btn is-hidden" id="pad-shove" data-key="7">Shove</button>
+          <button type="button" class="pad-btn is-hidden" id="pad-tre" data-key="8">Tre</button>
+          <button type="button" class="pad-btn is-hidden" id="pad-drift" data-key="4">Drift</button>
+        </div>
+
+        <div class="act-row" id="act-row-main">
+          <button type="button" class="pad-btn is-danger" id="pad-fire" data-key="35">Hit</button>
+          <button type="button" class="pad-btn is-danger is-hidden" id="pad-brake" data-key="1">Brake</button>
+          <button type="button" class="pad-btn is-primary" id="pad-jump" data-key="4">Jump</button>
+          <button type="button" class="pad-btn is-primary is-hidden" id="pad-gas" data-key="0">Gas</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Context bar for City Map and Replay -->
+    <div id="context-bar" class="is-hidden" aria-label="Context actions">
+      <button type="button" class="rail-btn is-hidden" id="ctx-recenter">Recenter</button>
+      <button type="button" class="rail-btn is-hidden" id="ctx-pin">Drop Pin</button>
+      <button type="button" class="rail-btn is-hidden" id="ctx-angle">Next Angle</button>
+      <button type="button" class="rail-btn is-alert" id="ctx-close">Close</button>
+    </div>
+
+    <!-- Daily Contracts Modal -->
+    <div id="daily-backdrop" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="daily-title">
+      <div class="modal-dialog">
+        <div class="modal-head">
+          <h2 id="daily-title">Daily Contracts</h2>
+          <button type="button" class="rail-btn" id="btn-daily-close">Close</button>
+        </div>
+        <div class="checker-rule" aria-hidden="true"></div>
+        <div class="daily-meta">
+          <span id="daily-date-label">Today's 15-minute street run</span>
+          <span class="daily-streak" id="daily-streak-label">Streak: 0 days</span>
+        </div>
+        <div class="contract-list" id="contract-list"></div>
+        <div class="daily-foot">
+          <span id="daily-jackpot-label">Finish all 3 contracts for a $2,500 Jackpot and full arsenal restock.</span>
+          <button type="button" class="rail-btn" id="btn-daily-go">Jump to Al-Tahlia</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Controls Reference Modal -->
+    <div id="help-backdrop" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="help-title">
+      <div class="modal-dialog">
+        <div class="modal-head">
+          <h2 id="help-title">Controls</h2>
+          <button type="button" class="rail-btn" id="btn-help-close">Close</button>
+        </div>
+        <div class="checker-rule" aria-hidden="true"></div>
+        <div class="help-grid">
+          <section class="help-section">
+            <h3>Touch and Saudi Drift</h3>
+            <ul class="help-list">
+              <li><span>Move or steer</span><span class="kbd">Left stick</span></li>
+              <li><span>Look around</span><span class="kbd">Drag open screen</span></li>
+              <li><span>Nitro boost</span><span class="kbd">Nitro button / Shift</span></li>
+              <li><span>Fast travel and rides</span><span class="kbd">Tools drawer</span></li>
+            </ul>
+          </section>
+          <section class="help-section">
+            <h3>Weapons (8 Total)</h3>
+            <ul class="help-list">
+              <li><span>Cycle arsenal</span><span class="kbd">Weap button / 1-8</span></li>
+              <li><span>Shotgun / RPG</span><span class="kbd">5 / 6</span></li>
+              <li><span>Pulse Cannon / Frag</span><span class="kbd">7 / 8</span></li>
+              <li><span>Fire / Aim</span><span class="kbd">Click / Right Click</span></li>
+            </ul>
+          </section>
+          <section class="help-section">
+            <h3>Skateboard</h3>
+            <ul class="help-list">
+              <li><span>Ollie / Manual</span><span class="kbd">Space / Shift</span></li>
+              <li><span>Flip tricks</span><span class="kbd">J K L U</span></li>
+              <li><span>Grab bumper</span><span class="kbd">E</span></li>
+              <li><span>Mount or step off</span><span class="kbd">G</span></li>
+            </ul>
+          </section>
+          <section class="help-section">
+            <h3>Vehicles and Toys</h3>
+            <ul class="help-list">
+              <li><span>Drive / Drift / Nitro</span><span class="kbd">WASD / Space / Shift</span></li>
+              <li><span>Slow-Mo Bullet-Time</span><span class="kbd">T</span></li>
+              <li><span>Map / Camera / Radio</span><span class="kbd">M / C / B</span></li>
+              <li><span>Replay / Pause</span><span class="kbd">Z / P or Esc</span></li>
+            </ul>
+          </section>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      'use strict';
+
+      const K = {
+        UP: 0, DOWN: 1, LEFT: 2, RIGHT: 3,
+        OLLIE: 4, KICK: 5, HEEL: 6, SHOVE: 7, TRE: 8, HARD: 9, IMP: 10, INDY: 11,
+        METHOD: 12, MANUAL: 13,
+        REPLAY: 14, CAM: 15, RESET: 16, MUSIC: 17, PAUSE: 18, FULL: 19, HELP: 20,
+        ENTER: 21, BOARD: 22, HORN: 23, ACT: 24, Q: 25, X: 26, V: 27, T: 28,
+        K1: 29, K2: 30, K3: 31, K4: 32, K5: 33, OK: 34, FIRE: 35, AIM: 36,
+        K6: 37, K7: 38, K8: 39
+      };
+
+      const WP_TAGS = ['Fist', 'Bat', '9mm', 'SMG', 'Shot', 'RPG', 'Pulse', 'Frag'];
+
+      const CODE_MAP = {
+        KeyW: K.UP, ArrowUp: K.UP,
+        KeyS: K.DOWN, ArrowDown: K.DOWN,
+        KeyA: K.LEFT, ArrowLeft: K.LEFT,
+        KeyD: K.RIGHT, ArrowRight: K.RIGHT,
+        Space: K.OLLIE,
+        KeyJ: K.KICK, KeyK: K.HEEL, KeyL: K.SHOVE,
+        KeyU: K.TRE, KeyI: K.HARD, KeyO: K.IMP,
+        KeyN: K.INDY, KeyM: K.METHOD,
+        ShiftLeft: K.MANUAL, ShiftRight: K.MANUAL,
+        KeyZ: K.REPLAY, KeyC: K.CAM, KeyR: K.RESET, KeyB: K.MUSIC,
+        KeyP: K.PAUSE, Escape: K.PAUSE,
+        Tab: K.HELP,
+        KeyF: K.ENTER, KeyG: K.BOARD, KeyH: K.HORN, KeyE: K.ACT,
+        KeyQ: K.Q, KeyX: K.X, KeyV: K.V, KeyT: K.T,
+        Digit1: K.K1, Digit2: K.K2, Digit3: K.K3, Digit4: K.K4, Digit5: K.K5,
+        Digit6: K.K6, Digit7: K.K7, Digit8: K.K8,
+        Enter: K.OK, NumpadEnter: K.OK,
+        ControlLeft: K.FIRE, ControlRight: K.FIRE
+      };
+
+      const stage = document.getElementById('stage');
+      const canvas = document.getElementById('canvas');
+      const bootScreen = document.getElementById('boot-screen');
+      const bootStage = document.getElementById('boot-stage');
+      const bootPct = document.getElementById('boot-pct');
+      const bootFill = document.getElementById('boot-fill');
+      const bootBarRole = document.getElementById('boot-bar-role');
+      const bootError = document.getElementById('boot-error');
+      const bootErrorMsg = document.getElementById('boot-error-msg');
+      const topRail = document.getElementById('top-rail');
+      const moreMenu = document.getElementById('more-menu');
+      const touchLayer = document.getElementById('touch-layer');
+      const contextBar = document.getElementById('context-bar');
+      const helpBackdrop = document.getElementById('help-backdrop');
+      const dailyBackdrop = document.getElementById('daily-backdrop');
+
+      const btnPause = document.getElementById('btn-pause');
+      const btnMap = document.getElementById('btn-map');
+      const btnDaily = document.getElementById('btn-daily');
+      const dailyBadge = document.getElementById('daily-badge');
+      const btnAudio = document.getElementById('btn-audio');
+      const btnMore = document.getElementById('btn-more');
+      const btnTouch = document.getElementById('btn-touch');
+      const btnCam = document.getElementById('btn-cam');
+      const btnRadio = document.getElementById('btn-radio');
+      const btnHelp = document.getElementById('btn-help');
+      const btnHelpClose = document.getElementById('btn-help-close');
+      const btnDailyClose = document.getElementById('btn-daily-close');
+      const btnDailyGo = document.getElementById('btn-daily-go');
+      const btnFull = document.getElementById('btn-full');
+      const btnInstall = document.getElementById('btn-install');
+      const btnSlowmo = document.getElementById('btn-slowmo');
+      const btnRefill = document.getElementById('btn-refill');
+      const btnReload = document.getElementById('btn-reload');
+
+      const dailyDateLabel = document.getElementById('daily-date-label');
+      const dailyStreakLabel = document.getElementById('daily-streak-label');
+      const dailyJackpotLabel = document.getElementById('daily-jackpot-label');
+      const contractList = document.getElementById('contract-list');
+
+      const ctxRecenter = document.getElementById('ctx-recenter');
+      const ctxPin = document.getElementById('ctx-pin');
+      const ctxAngle = document.getElementById('ctx-angle');
+      const ctxClose = document.getElementById('ctx-close');
+
+      const stickBase = document.getElementById('stick-base');
+      const stickKnob = document.getElementById('stick-knob');
+
+      const padShift = document.getElementById('pad-shift');
+      const padFlip = document.getElementById('pad-flip');
+      const padRear = document.getElementById('pad-rear');
+      const padEnter = document.getElementById('pad-enter');
+      const padBoard = document.getElementById('pad-board');
+      const padAct = document.getElementById('pad-act');
+      const padWeap = document.getElementById('pad-weap');
+      const padHorn = document.getElementById('pad-horn');
+      const padReplay = document.getElementById('pad-replay');
+      const padCrouch = document.getElementById('pad-crouch');
+      const padAim = document.getElementById('pad-aim');
+      const padKick = document.getElementById('pad-kick');
+      const padHeel = document.getElementById('pad-heel');
+      const padShove = document.getElementById('pad-shove');
+      const padTre = document.getElementById('pad-tre');
+      const padDrift = document.getElementById('pad-drift');
+      const padFire = document.getElementById('pad-fire');
+      const padBrake = document.getElementById('pad-brake');
+      const padJump = document.getElementById('pad-jump');
+      const padGas = document.getElementById('pad-gas');
+
+      const coarseQuery = window.matchMedia('(pointer: coarse)');
+      let engineReady = false;
+      let touchEnabled = coarseQuery.matches || navigator.maxTouchPoints > 0;
+      let lastState = -1;
+      let currentGameMode = 0;
+      let currentHeroMode = 0;
+      let currentInChart = false;
+      let currentWeapon = 0;
+      let currentSlowMo = false;
+      let helpOpen = false;
+      let dailyOpen = false;
+      let moreOpen = false;
+
+      // Exact VisualViewport sizing so mobile browser URL/nav bars never push controls off-screen
+      function syncViewport() {
+        const vv = window.visualViewport;
+        const w = vv ? Math.min(window.innerWidth, vv.width) : window.innerWidth;
+        const h = vv ? Math.min(window.innerHeight, vv.height) : window.innerHeight;
+        stage.style.width = Math.round(w) + 'px';
+        stage.style.height = Math.round(h) + 'px';
+        stage.style.top = vv ? Math.round(Math.max(0, vv.offsetTop)) + 'px' : '0px';
+        stage.style.left = vv ? Math.round(Math.max(0, vv.offsetLeft)) + 'px' : '0px';
+        handleResize();
+      }
+
+      if (window.visualViewport) {
+        window.visualViewport.addEventListener('resize', syncViewport);
+        window.visualViewport.addEventListener('scroll', syncViewport);
+      }
+
+      // Daily 15-Minute Contracts (date-seeded, persisted in localStorage)
+      const CONTRACT_POOL = [
+        { id: 'drift_pts', title: 'Al-Tahlia Drifter', desc: 'Bank 4,000 Hajwala drift points.', stat: 0, goal: 4000, unit: 'pts', reward: 600 },
+        { id: 'top_kmh', title: 'Riyadh Speedster', desc: 'Reach 205 KM/H on any road or causeway.', stat: 2, goal: 205, unit: 'km/h', reward: 500 },
+        { id: 'blasts', title: 'Blast Artist', desc: 'Land 4 RPG, Frag or Pulse Cannon blasts.', stat: 3, goal: 4, unit: 'blasts', reward: 550 },
+        { id: 'crates', title: 'Golden Crate Hunter', desc: 'Collect 2 glowing Golden Supply Crates.', stat: 4, goal: 2, unit: 'crates', reward: 500 },
+        { id: 'best_combo', title: 'Tafheet Master', desc: 'Bank a single 1,500+ drift combo.', stat: 5, goal: 1500, unit: 'pts', reward: 650 },
+        { id: 'drift_m', title: 'Sideways Miles', desc: 'Slide sideways for 400 total meters.', stat: 1, goal: 400, unit: 'm', reward: 550 },
+        { id: 'air_m', title: 'Big Air Stunt', desc: 'Catch 50 meters of vehicle ramp airtime.', stat: 6, goal: 50, unit: 'm', reward: 500 },
+        { id: 'saher', title: 'Saher Rebel', desc: 'Trigger 2 Saher speed trap flashes.', stat: 8, goal: 2, unit: 'flashes', reward: 600 }
+      ];
+
+      function todayKey() {
+        const d = new Date();
+        return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+      }
+
+      function pickDailyContracts(dayStr) {
+        let h = 2166136261;
+        for (let i = 0; i < dayStr.length; i++) {
+          h ^= dayStr.charCodeAt(i);
+          h = Math.imul(h, 16777619);
+        }
+        const pool = CONTRACT_POOL.slice();
+        const out = [];
+        for (let k = 0; k < 3; k++) {
+          h = Math.imul(h ^ (h >>> 15), 2246822519) >>> 0;
+          const idx = h % pool.length;
+          out.push(pool.splice(idx, 1)[0]);
+        }
+        return out;
+      }
+
+      const DAILY_KEY = 'gridlock_daily_v1';
+      let dailyState = null;
+      let dailyContracts = [];
+
+      function loadDaily() {
+        const today = todayKey();
+        dailyContracts = pickDailyContracts(today);
+        let saved = null;
+        try { saved = JSON.parse(localStorage.getItem(DAILY_KEY) || 'null'); } catch (_) {}
+        if (!saved || saved.day !== today) {
+          const prevStreak = saved && saved.streak ? saved.streak : 0;
+          const prevDone = saved && saved.jackpot ? true : false;
+          dailyState = {
+            day: today,
+            done: {},
+            progress: {},
+            jackpot: false,
+            streak: prevDone ? prevStreak : prevStreak
+          };
+          saveDaily();
+        } else {
+          dailyState = saved;
+        }
+        renderDailyUI();
+      }
+
+      function saveDaily() {
+        try { localStorage.setItem(DAILY_KEY, JSON.stringify(dailyState)); } catch (_) {}
+      }
+
+      function updateDailyFromEngine() {
+        if (!engineReady || !Module._wasm_get_stat || !dailyState) return;
+        let changed = false;
+        let doneCount = 0;
+        for (let i = 0; i < dailyContracts.length; i++) {
+          const c = dailyContracts[i];
+          const val = Math.max(dailyState.progress[c.id] || 0, Module._wasm_get_stat(c.stat) || 0);
+          if (val !== (dailyState.progress[c.id] || 0)) {
+            dailyState.progress[c.id] = val;
+            changed = true;
+          }
+          if (val >= c.goal && !dailyState.done[c.id]) {
+            dailyState.done[c.id] = true;
+            changed = true;
+            if (Module._wasm_award_cash) Module._wasm_award_cash(c.reward);
+          }
+          if (dailyState.done[c.id]) doneCount++;
+        }
+        if (doneCount === 3 && !dailyState.jackpot) {
+          dailyState.jackpot = true;
+          dailyState.streak = (dailyState.streak || 0) + 1;
+          changed = true;
+          if (Module._wasm_award_cash) Module._wasm_award_cash(2500);
+          if (Module._wasm_refill_ammo) Module._wasm_refill_ammo();
+        }
+        if (changed) {
+          saveDaily();
+          renderDailyUI();
+        }
+      }
+
+      function renderDailyUI() {
+        if (!dailyState) return;
+        let doneCount = 0;
+        dailyDateLabel.textContent = 'Run date: ' + dailyState.day;
+        dailyStreakLabel.textContent = 'Streak: ' + (dailyState.streak || 0) + (dailyState.streak === 1 ? ' day' : ' days');
+        contractList.innerHTML = '';
+        for (let i = 0; i < dailyContracts.length; i++) {
+          const c = dailyContracts[i];
+          const val = Math.min(c.goal, dailyState.progress[c.id] || 0);
+          const done = !!dailyState.done[c.id];
+          if (done) doneCount++;
+          const pct = Math.min(100, Math.round((val / c.goal) * 100));
+          const card = document.createElement('div');
+          card.className = 'contract-card' + (done ? ' is-done' : '');
+          card.innerHTML =
+            '<div class="contract-top">' +
+              '<span class="contract-title">' + c.title + '</span>' +
+              '<span class="contract-reward">' + (done ? 'DONE +$' + c.reward : '+$' + c.reward) + '</span>' +
+            '</div>' +
+            '<p class="contract-desc">' + c.desc + '</p>' +
+            '<div class="contract-bar-wrap">' +
+              '<div class="contract-bar"><div class="contract-fill" style="width:' + pct + '%"></div></div>' +
+              '<span class="contract-stat">' + val + ' / ' + c.goal + '</span>' +
+            '</div>';
+          contractList.appendChild(card);
+        }
+        dailyBadge.textContent = doneCount + '/3';
+        btnDaily.classList.toggle('is-ok', doneCount === 3);
+        dailyJackpotLabel.textContent = dailyState.jackpot
+          ? 'Daily Jackpot claimed (+$2,500 and full arsenal restock). Come back tomorrow for new contracts.'
+          : 'Finish all 3 contracts for a $2,500 Jackpot and full arsenal restock.';
+      }
+
+      // Web Audio bridge with automatic 44.1kHz -> device sample-rate resampling
+      let audioCtx = null;
+      let audioNode = null;
+      let audioPtrL = 0;
+      let audioPtrR = 0;
+      let audioBufCap = 0;
+      let audioUnlocked = false;
+      let audioMuted = false;
+      const ENGINE_SR = 44100;
+
+      function initAudio() {
+        if (!engineReady || !window.Module || !Module._wasm_audio_pull) return;
+        if (!audioCtx) {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (!AC) return;
+          try {
+            audioCtx = new AC({ sampleRate: ENGINE_SR });
+          } catch (_) {
+            audioCtx = new AC();
+          }
+          const bufLen = 1024;
+          audioNode = audioCtx.createScriptProcessor(bufLen, 0, 2);
+          audioNode.onaudioprocess = function (ev) {
+            const outL = ev.outputBuffer.getChannelData(0);
+            const outR = ev.outputBuffer.getChannelData(1);
+            const outN = outL.length;
+            if (!engineReady || audioMuted || !Module._wasm_audio_pull) {
+              outL.fill(0);
+              outR.fill(0);
+              return;
+            }
+            const devSR = audioCtx.sampleRate || ENGINE_SR;
+            const ratio = ENGINE_SR / devSR;
+            const need = Math.max(1, Math.ceil(outN * ratio) + 2);
+            if (need > audioBufCap) {
+              if (audioPtrL) Module._free(audioPtrL);
+              if (audioPtrR) Module._free(audioPtrR);
+              audioBufCap = need;
+              audioPtrL = Module._malloc(need * 4);
+              audioPtrR = Module._malloc(need * 4);
+            }
+            if (Math.abs(ratio - 1) < 0.002) {
+              Module._wasm_audio_pull(audioPtrL, audioPtrR, outN);
+              outL.set(Module.HEAPF32.subarray(audioPtrL >> 2, (audioPtrL >> 2) + outN));
+              outR.set(Module.HEAPF32.subarray(audioPtrR >> 2, (audioPtrR >> 2) + outN));
+            } else {
+              const srcN = Math.ceil(outN * ratio) + 1;
+              Module._wasm_audio_pull(audioPtrL, audioPtrR, srcN);
+              const fL = Module.HEAPF32.subarray(audioPtrL >> 2, (audioPtrL >> 2) + srcN);
+              const fR = Module.HEAPF32.subarray(audioPtrR >> 2, (audioPtrR >> 2) + srcN);
+              for (let i = 0; i < outN; i++) {
+                const pos = i * ratio;
+                const idx = Math.min(srcN - 2, pos | 0);
+                const frac = pos - idx;
+                outL[i] = fL[idx] + (fL[idx + 1] - fL[idx]) * frac;
+                outR[i] = fR[idx] + (fR[idx + 1] - fR[idx]) * frac;
+              }
+            }
+          };
+          audioNode.connect(audioCtx.destination);
+        }
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(function () {});
+        }
+        audioUnlocked = true;
+        updateAudioButton();
+      }
+
+      function updateAudioButton() {
+        const active = audioUnlocked && !audioMuted;
+        btnAudio.setAttribute('aria-pressed', active ? 'true' : 'false');
+        btnAudio.setAttribute('aria-label', audioMuted ? 'Sound muted, tap to unmute' : 'Sound on, tap to mute');
+      }
+
+      function showBootError(msg) {
+        bootErrorMsg.textContent = msg;
+        bootError.classList.remove('is-hidden');
+        bootStage.textContent = 'LOAD FAILED';
+      }
+
+      window.onGridlockLoad = function (pct, label) {
+        if (pct < 0) {
+          showBootError(label || 'WebGL2 could not start.');
+          return;
+        }
+        const scaled = Math.max(0, Math.min(100, Math.round(20 + pct * 80)));
+        bootStage.textContent = label || 'LOADING';
+        bootPct.textContent = scaled + '%';
+        bootFill.style.width = scaled + '%';
+        bootBarRole.setAttribute('aria-valuenow', String(scaled));
+        if (pct >= 1) {
+          engineReady = true;
+          bootScreen.classList.add('is-hidden');
+          topRail.classList.remove('is-hidden');
+          loadDaily();
+          syncTouchToggleUI();
+          syncViewport();
+          startStateLoop();
+        }
+      };
+
+      function pulseKey(key, source) {
+        if (!engineReady || !Module._wasm_key) return;
+        Module._wasm_key(key, 1, source || 1);
+        window.setTimeout(function () {
+          if (Module._wasm_key) Module._wasm_key(key, 0, source || 1);
+        }, 65);
+      }
+
+      function setKey(key, down, source) {
+        if (!engineReady || !Module._wasm_key) return;
+        Module._wasm_key(key, down ? 1 : 0, source || 0);
+      }
+
+      function handleResize() {
+        if (!window.Module || !Module._wasm_resize) return;
+        const rect = canvas.getBoundingClientRect();
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        const w = Math.max(320, Math.round(rect.width * dpr));
+        const h = Math.max(240, Math.round(rect.height * dpr));
+        Module._wasm_resize(w, h);
+        if (Module._wasm_set_mobile) {
+          Module._wasm_set_mobile(touchEnabled || rect.width <= 900 ? 1 : 0);
+        }
+      }
+
+      window.addEventListener('resize', syncViewport);
+      window.addEventListener('orientationchange', function () {
+        window.setTimeout(syncViewport, 140);
+      });
+
+      function setMoreOpen(open) {
+        moreOpen = open;
+        moreMenu.classList.toggle('is-hidden', !open);
+        btnMore.setAttribute('aria-expanded', open ? 'true' : 'false');
+      }
+
+      function setDailyOpen(open) {
+        dailyOpen = open;
+        if (open) {
+          setMoreOpen(false);
+          setHelpOpen(false);
+          updateDailyFromEngine();
+          renderDailyUI();
+        }
+        dailyBackdrop.classList.toggle('is-hidden', !open);
+        if (open) {
+          if (document.pointerLockElement === canvas) document.exitPointerLock();
+          if (Module._wasm_release_all) Module._wasm_release_all();
+          btnDailyClose.focus();
+        } else {
+          btnDaily.focus();
+        }
+      }
+
+      function setHelpOpen(open) {
+        helpOpen = open;
+        if (open) {
+          setMoreOpen(false);
+          dailyOpen = false;
+          dailyBackdrop.classList.add('is-hidden');
+        }
+        helpBackdrop.classList.toggle('is-hidden', !open);
+        if (open) {
+          if (document.pointerLockElement === canvas) document.exitPointerLock();
+          if (Module._wasm_release_all) Module._wasm_release_all();
+          btnHelpClose.focus();
+        } else {
+          btnMore.focus();
+        }
+      }
+
+      // Top rail & drawer actions
+      btnReload.addEventListener('click', function () { window.location.reload(); });
+      btnPause.addEventListener('click', function () { setMoreOpen(false); initAudio(); pulseKey(K.PAUSE, 1); });
+      btnMap.addEventListener('click', function () { setMoreOpen(false); initAudio(); pulseKey(K.METHOD, 1); });
+      btnDaily.addEventListener('click', function () { initAudio(); setDailyOpen(!dailyOpen); });
+      btnMore.addEventListener('click', function () { initAudio(); setMoreOpen(!moreOpen); });
+
+      btnDailyClose.addEventListener('click', function () { setDailyOpen(false); });
+      dailyBackdrop.addEventListener('click', function (ev) { if (ev.target === dailyBackdrop) setDailyOpen(false); });
+      btnDailyGo.addEventListener('click', function () {
+        setDailyOpen(false);
+        initAudio();
+        if (engineReady && Module._wasm_teleport) Module._wasm_teleport(0);
+      });
+
+      btnCam.addEventListener('click', function () { setMoreOpen(false); initAudio(); pulseKey(K.CAM, 1); });
+      btnRadio.addEventListener('click', function () { setMoreOpen(false); initAudio(); pulseKey(K.MUSIC, 1); });
+      btnSlowmo.addEventListener('click', function () {
+        setMoreOpen(false);
+        initAudio();
+        if (engineReady && Module._wasm_toggle_slowmo) Module._wasm_toggle_slowmo();
+      });
+      btnRefill.addEventListener('click', function () {
+        setMoreOpen(false);
+        initAudio();
+        if (engineReady && Module._wasm_refill_ammo) Module._wasm_refill_ammo();
+      });
+
+      document.querySelectorAll('[data-tp]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          setMoreOpen(false);
+          initAudio();
+          const spot = parseInt(btn.getAttribute('data-tp'), 10);
+          if (engineReady && Module._wasm_teleport) Module._wasm_teleport(spot);
+        });
+      });
+
+      document.querySelectorAll('[data-ride]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          setMoreOpen(false);
+          initAudio();
+          const preset = parseInt(btn.getAttribute('data-ride'), 10);
+          if (engineReady && Module._wasm_spawn_ride) Module._wasm_spawn_ride(preset);
+        });
+      });
+
+      document.querySelectorAll('[data-vibe]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          setMoreOpen(false);
+          initAudio();
+          const v = parseInt(btn.getAttribute('data-vibe'), 10);
+          if (engineReady && Module._wasm_set_vibe) Module._wasm_set_vibe(v);
+        });
+      });
+
+      btnAudio.addEventListener('click', function () {
+        if (!audioUnlocked) {
+          audioMuted = false;
+          initAudio();
+          return;
+        }
+        audioMuted = !audioMuted;
+        if (Module._wasm_toggle_mute) Module._wasm_toggle_mute();
+        updateAudioButton();
+      });
+
+      function syncTouchToggleUI() {
+        btnTouch.setAttribute('aria-pressed', touchEnabled ? 'true' : 'false');
+        if (engineReady && Module._wasm_set_touch_ui) {
+          Module._wasm_set_touch_ui(touchEnabled ? 1 : 0);
+        }
+        refreshOverlayVisibility();
+      }
+
+      btnTouch.addEventListener('click', function () {
+        touchEnabled = !touchEnabled;
+        if (!touchEnabled && Module._wasm_stick) Module._wasm_stick(0, 0, 0);
+        syncTouchToggleUI();
+        setMoreOpen(false);
+      });
+
+      btnHelp.addEventListener('click', function () { setHelpOpen(!helpOpen); });
+      btnHelpClose.addEventListener('click', function () { setHelpOpen(false); });
+      helpBackdrop.addEventListener('click', function (ev) {
+        if (ev.target === helpBackdrop) setHelpOpen(false);
+      });
+
+      // Offline PWA Service Worker + Install App prompt
+      let deferredInstallPrompt = null;
+      if ('serviceWorker' in navigator) {
+        window.addEventListener('load', function () {
+          navigator.serviceWorker.register('sw.js').catch(function () {});
+        });
+      }
+      window.addEventListener('beforeinstallprompt', function (ev) {
+        ev.preventDefault();
+        deferredInstallPrompt = ev;
+        btnInstall.classList.add('is-ok');
+      });
+      window.addEventListener('appinstalled', function () {
+        deferredInstallPrompt = null;
+        btnInstall.textContent = 'Installed';
+        btnInstall.classList.add('is-ok');
+      });
+      if (window.matchMedia('(display-mode: fullscreen)').matches || window.matchMedia('(display-mode: standalone)').matches) {
+        btnInstall.textContent = 'Installed';
+      }
+      btnInstall.addEventListener('click', function () {
+        setMoreOpen(false);
+        if (deferredInstallPrompt) {
+          deferredInstallPrompt.prompt();
+          deferredInstallPrompt.userChoice.catch(function () {}).finally(function () {
+            deferredInstallPrompt = null;
+          });
+        } else {
+          window.alert('To install GRIDLOCK \'02 offline: open your browser menu and tap "Install app" or "Add to Home screen". Once cached, it launches fullscreen without internet.');
+        }
+      });
+
+      btnFull.addEventListener('click', function () {
+        setMoreOpen(false);
+        const el = document.documentElement;
+        if (!document.fullscreenElement) {
+          if (el.requestFullscreen) el.requestFullscreen().catch(function () {});
+        } else if (document.exitFullscreen) {
+          document.exitFullscreen().catch(function () {});
+        }
+      });
+
+      // Context bar buttons (Map / Replay)
+      ctxRecenter.addEventListener('click', function () { initAudio(); pulseKey(K.RESET, 1); });
+      ctxPin.addEventListener('click', function () { initAudio(); pulseKey(K.OK, 1); });
+      ctxAngle.addEventListener('click', function () { initAudio(); pulseKey(K.CAM, 1); });
+      ctxClose.addEventListener('click', function () { initAudio(); pulseKey(K.PAUSE, 1); });
+
+      // 8-Weapon cycler on touch
+      padWeap.addEventListener('pointerdown', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        initAudio();
+        padWeap.classList.add('is-pressed');
+        const nextIdx = (currentWeapon + 1) % 8;
+        if (engineReady && Module._wasm_select_weapon) {
+          Module._wasm_select_weapon(nextIdx);
+        }
+      });
+      padWeap.addEventListener('pointerup', function () { padWeap.classList.remove('is-pressed'); });
+      padWeap.addEventListener('pointercancel', function () { padWeap.classList.remove('is-pressed'); });
+
+      // Holdable touch buttons (multi-touch safe)
+      const holdButtons = document.querySelectorAll('.pad-btn[data-key]');
+      holdButtons.forEach(function (btn) {
+        const keyCode = parseInt(btn.getAttribute('data-key'), 10);
+        let activePointer = null;
+        btn.addEventListener('pointerdown', function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          initAudio();
+          if (activePointer !== null) return;
+          activePointer = ev.pointerId;
+          try { btn.setPointerCapture(ev.pointerId); } catch (_) {}
+          btn.classList.add('is-pressed');
+          setKey(keyCode, true, 1);
+        });
+        function release(ev) {
+          if (activePointer === null || ev.pointerId !== activePointer) return;
+          activePointer = null;
+          btn.classList.remove('is-pressed');
+          setKey(keyCode, false, 1);
+        }
+        btn.addEventListener('pointerup', release);
+        btn.addEventListener('pointercancel', release);
+        btn.addEventListener('lostpointercapture', function () {
+          if (activePointer !== null) {
+            activePointer = null;
+            btn.classList.remove('is-pressed');
+            setKey(keyCode, false, 1);
+          }
+        });
+      });
+
+      // Virtual Left Analog Thumbstick
+      let stickPointer = null;
+      let stickCenterX = 0;
+      let stickCenterY = 0;
+      let stickMaxR = 40;
+
+      function updateStick(clientX, clientY) {
+        let dx = clientX - stickCenterX;
+        let dy = clientY - stickCenterY;
+        const dist = Math.hypot(dx, dy);
+        if (dist > stickMaxR) {
+          dx = (dx / dist) * stickMaxR;
+          dy = (dy / dist) * stickMaxR;
+        }
+        stickKnob.style.transform = 'translate3d(' + dx.toFixed(1) + 'px,' + dy.toFixed(1) + 'px,0)';
+        const nx = dx / stickMaxR;
+        const ny = dy / stickMaxR;
+        const steerOnly = (currentHeroMode === 2 || currentHeroMode === 3) ? 1 : 0;
+        if (engineReady && Module._wasm_stick) {
+          Module._wasm_stick(nx, ny, steerOnly);
+        }
+      }
+
+      stickBase.addEventListener('pointerdown', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        initAudio();
+        if (stickPointer !== null) return;
+        stickPointer = ev.pointerId;
+        try { stickBase.setPointerCapture(ev.pointerId); } catch (_) {}
+        const r = stickBase.getBoundingClientRect();
+        stickCenterX = r.left + r.width * 0.5;
+        stickCenterY = r.top + r.height * 0.5;
+        stickMaxR = Math.max(28, r.width * 0.36);
+        stickBase.classList.add('is-active');
+        updateStick(ev.clientX, ev.clientY);
+      });
+
+      stickBase.addEventListener('pointermove', function (ev) {
+        if (ev.pointerId !== stickPointer) return;
+        ev.preventDefault();
+        updateStick(ev.clientX, ev.clientY);
+      });
+
+      function resetStick(ev) {
+        if (stickPointer === null || (ev && ev.pointerId !== stickPointer)) return;
+        stickPointer = null;
+        stickBase.classList.remove('is-active');
+        stickKnob.style.transform = 'translate3d(0,0,0)';
+        if (engineReady && Module._wasm_stick) Module._wasm_stick(0, 0, 0);
+      }
+
+      stickBase.addEventListener('pointerup', resetStick);
+      stickBase.addEventListener('pointercancel', resetStick);
+      stickBase.addEventListener('lostpointercapture', function () {
+        stickPointer = null;
+        stickBase.classList.remove('is-active');
+        stickKnob.style.transform = 'translate3d(0,0,0)';
+        if (engineReady && Module._wasm_stick) Module._wasm_stick(0, 0, 0);
+      });
+
+      // Canvas Pointer & Multi-Touch (Menu tap/drag, Map pan/pinch, Camera look, Desktop Pointer Lock)
+      const activeCanvasTouches = new Map();
+      let lookPointerId = null;
+      let lookLastX = 0;
+      let lookLastY = 0;
+      let pinchDist = 0;
+
+      function canvasNorm(clientX, clientY) {
+        const r = canvas.getBoundingClientRect();
+        return {
+          x: Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width))),
+          y: Math.max(0, Math.min(1, (clientY - r.top) / Math.max(1, r.height)))
+        };
+      }
+
+      canvas.addEventListener('contextmenu', function (ev) { ev.preventDefault(); });
+
+      canvas.addEventListener('pointerdown', function (ev) {
+        if (!engineReady || helpOpen || dailyOpen) return;
+        if (moreOpen) setMoreOpen(false);
+        initAudio();
+        const isMenu = (currentGameMode === 0 || currentGameMode === 3);
+
+        if (ev.pointerType === 'mouse') {
+          if (isMenu) {
+            const p = canvasNorm(ev.clientX, ev.clientY);
+            Module._wasm_pointer(p.x, p.y, 1);
+          } else if (currentGameMode === 1) {
+            if (document.pointerLockElement !== canvas) {
+              if (canvas.requestPointerLock) {
+                try { canvas.requestPointerLock(); } catch (_) {}
+              }
+            } else {
+              if (ev.button === 0) setKey(K.FIRE, true, 0);
+              if (ev.button === 2) setKey(K.AIM, true, 0);
+            }
+          }
+          return;
+        }
+
+        ev.preventDefault();
+        try { canvas.setPointerCapture(ev.pointerId); } catch (_) {}
+        activeCanvasTouches.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+
+        if (isMenu) {
+          if (activeCanvasTouches.size === 1) {
+            const p = canvasNorm(ev.clientX, ev.clientY);
+            Module._wasm_pointer(p.x, p.y, 1);
+          } else if (activeCanvasTouches.size === 2 && currentInChart) {
+            const pts = Array.from(activeCanvasTouches.values());
+            pinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+            Module._wasm_pointer(0.5, 0.5, 3);
+          }
+          return;
+        }
+
+        if (currentGameMode === 1 && lookPointerId === null) {
+          lookPointerId = ev.pointerId;
+          lookLastX = ev.clientX;
+          lookLastY = ev.clientY;
+        }
+      });
+
+      canvas.addEventListener('pointermove', function (ev) {
+        if (!engineReady || helpOpen || dailyOpen) return;
+        const isMenu = (currentGameMode === 0 || currentGameMode === 3);
+
+        if (ev.pointerType === 'mouse') {
+          if (document.pointerLockElement === canvas && currentGameMode === 1) {
+            Module._wasm_look(ev.movementX || 0, ev.movementY || 0);
+          } else if (isMenu) {
+            const p = canvasNorm(ev.clientX, ev.clientY);
+            Module._wasm_pointer(p.x, p.y, 0);
+          }
+          return;
+        }
+
+        if (!activeCanvasTouches.has(ev.pointerId)) return;
+        ev.preventDefault();
+        activeCanvasTouches.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+
+        if (isMenu) {
+          if (activeCanvasTouches.size === 2 && currentInChart) {
+            const pts = Array.from(activeCanvasTouches.values());
+            const d = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+            if (pinchDist > 0) Module._wasm_wheel((d - pinchDist) * 0.08);
+            pinchDist = d;
+          } else if (activeCanvasTouches.size === 1) {
+            const p = canvasNorm(ev.clientX, ev.clientY);
+            Module._wasm_pointer(p.x, p.y, 0);
+          }
+          return;
+        }
+
+        if (ev.pointerId === lookPointerId && currentGameMode === 1) {
+          const dx = (ev.clientX - lookLastX) * 1.45;
+          const dy = (ev.clientY - lookLastY) * 1.25;
+          lookLastX = ev.clientX;
+          lookLastY = ev.clientY;
+          Module._wasm_look(dx, dy);
+        }
+      });
+
+      function endCanvasPointer(ev, cancelled) {
+        if (!engineReady) return;
+        const isMenu = (currentGameMode === 0 || currentGameMode === 3);
+
+        if (ev.pointerType === 'mouse') {
+          if (ev.button === 0) setKey(K.FIRE, false, 0);
+          if (ev.button === 2) setKey(K.AIM, false, 0);
+          if (isMenu) {
+            const p = canvasNorm(ev.clientX, ev.clientY);
+            Module._wasm_pointer(p.x, p.y, cancelled ? 3 : 2);
+          }
+          return;
+        }
+
+        if (activeCanvasTouches.has(ev.pointerId)) {
+          activeCanvasTouches.delete(ev.pointerId);
+          if (isMenu && activeCanvasTouches.size === 0) {
+            const p = canvasNorm(ev.clientX, ev.clientY);
+            Module._wasm_pointer(p.x, p.y, cancelled ? 3 : 2);
+          }
+          if (activeCanvasTouches.size < 2) pinchDist = 0;
+        }
+        if (ev.pointerId === lookPointerId) {
+          lookPointerId = null;
+        }
+      }
+
+      canvas.addEventListener('pointerup', function (ev) { endCanvasPointer(ev, false); });
+      canvas.addEventListener('pointercancel', function (ev) { endCanvasPointer(ev, true); });
+
+      canvas.addEventListener('wheel', function (ev) {
+        if (!engineReady || helpOpen || dailyOpen) return;
+        if (currentGameMode === 0 || currentGameMode === 3) {
+          ev.preventDefault();
+          Module._wasm_wheel(-ev.deltaY * 0.04);
+        }
+      }, { passive: false });
+
+      // Physical Keyboard
+      window.addEventListener('keydown', function (ev) {
+        if (dailyOpen) {
+          if (ev.code === 'Escape') {
+            ev.preventDefault();
+            setDailyOpen(false);
+          }
+          return;
+        }
+        if (helpOpen) {
+          if (ev.code === 'Escape') {
+            ev.preventDefault();
+            setHelpOpen(false);
+          }
+          return;
+        }
+        if (moreOpen && ev.code === 'Escape') {
+          ev.preventDefault();
+          setMoreOpen(false);
+          btnMore.focus();
+          return;
+        }
+        if (!engineReady) return;
+        const k = CODE_MAP[ev.code];
+        if (k === undefined) return;
+        if (ev.metaKey) return;
+        ev.preventDefault();
+        if (ev.repeat) return;
+        initAudio();
+        setKey(k, true, 0);
+      });
+
+      window.addEventListener('keyup', function (ev) {
+        if (!engineReady) return;
+        const k = CODE_MAP[ev.code];
+        if (k === undefined) return;
+        setKey(k, false, 0);
+      });
+
+      document.addEventListener('pointerlockchange', function () {
+        if (document.pointerLockElement !== canvas && engineReady && Module._wasm_release_all) {
+          Module._wasm_release_all();
+        }
+      });
+
+      window.addEventListener('blur', function () {
+        if (engineReady && Module._wasm_release_all) Module._wasm_release_all();
+        resetStick(null);
+        lookPointerId = null;
+      });
+
+      // Context-aware touch HUD updater
+      function showEl(el, visible) {
+        el.classList.toggle('is-hidden', !visible);
+      }
+
+      function refreshOverlayVisibility() {
+        if (!engineReady) return;
+        const playing = (currentGameMode === 1);
+        const replay = (currentGameMode === 2);
+
+        showEl(touchLayer, touchEnabled && playing);
+
+        const showCtx = currentInChart || replay;
+        showEl(contextBar, showCtx);
+        showEl(ctxRecenter, currentInChart);
+        showEl(ctxPin, currentInChart);
+        showEl(ctxAngle, replay);
+        ctxClose.textContent = replay ? 'Exit Replay' : 'Close Map';
+
+        if (!playing && document.pointerLockElement === canvas && document.exitPointerLock) {
+          document.exitPointerLock();
+        }
+      }
+
+      function applyGameState(s) {
+        const gMode = s & 3;
+        const hMode = (s >> 2) & 7;
+        const isBike = ((s >> 5) & 1) !== 0;
+        const inChart = ((s >> 6) & 1) !== 0;
+        const hasBoard = ((s >> 7) & 1) !== 0;
+        const nearVeh = ((s >> 8) & 1) !== 0;
+        const canTow = ((s >> 11) & 1) !== 0;
+        const isMuted = ((s >> 12) & 1) !== 0;
+        currentWeapon = (s >> 15) & 7;
+        currentSlowMo = ((s >> 18) & 1) !== 0;
+
+        currentGameMode = gMode;
+        currentHeroMode = hMode;
+        currentInChart = inChart;
+        audioMuted = isMuted;
+        updateAudioButton();
+        btnSlowmo.setAttribute('aria-pressed', currentSlowMo ? 'true' : 'false');
+
+        const onBoard = (hMode === 1);
+        const inCar = (hMode === 2);
+        const onBike = (hMode === 3);
+        const driving = inCar || onBike;
+
+        stickKnob.textContent = driving ? 'STEER' : 'MOVE';
+
+        // Aux stick buttons (Nitro in cars & motorbikes!)
+        const showNitro = inCar || (onBike && !isBike);
+        padShift.textContent = onBoard ? 'Manual' : showNitro ? 'Nitro' : onBike ? 'Wheelie' : 'Sprint';
+        padShift.classList.toggle('is-nitro', showNitro);
+        showEl(padShift, true);
+        showEl(padFlip, driving);
+        showEl(padRear, driving);
+
+        // Top action row
+        padEnter.textContent = driving ? 'Exit' : 'Enter';
+        padEnter.classList.toggle('is-context', !driving && nearVeh);
+        showEl(padEnter, driving || nearVeh || hMode === 0);
+        padBoard.textContent = onBoard ? 'Off' : 'Board';
+        showEl(padBoard, !driving && (hasBoard || onBoard));
+        padAct.textContent = canTow ? 'Grab' : 'Act';
+        padAct.classList.toggle('is-context', canTow);
+        showEl(padAct, !driving || canTow);
+        padWeap.textContent = WP_TAGS[currentWeapon] || 'Weap';
+        padWeap.classList.toggle('is-context', currentWeapon >= 4);
+        showEl(padWeap, hMode === 0);
+        showEl(padHorn, inCar);
+        showEl(padReplay, onBoard || driving);
+
+        // Mid action row
+        showEl(padCrouch, hMode === 0);
+        showEl(padAim, hMode === 0);
+        showEl(padKick, onBoard || onBike);
+        padKick.textContent = onBike ? 'Trick' : 'Kick';
+        showEl(padHeel, onBoard);
+        showEl(padShove, onBoard);
+        showEl(padTre, onBoard);
+        showEl(padDrift, inCar);
+
+        // Main thumb row
+        showEl(padFire, hMode === 0);
+        padFire.textContent = currentWeapon === 7 ? 'Throw' : currentWeapon >= 2 ? 'Fire' : currentWeapon === 1 ? 'Swing' : 'Hit';
+        showEl(padBrake, driving);
+        showEl(padGas, driving);
+        padGas.textContent = isBike ? 'Pedal' : 'Gas';
+        showEl(padJump, !inCar);
+        padJump.textContent = onBoard ? 'Ollie' : onBike ? 'Hop' : 'Jump';
+
+        refreshOverlayVisibility();
+      }
+
+      function startStateLoop() {
+        window.setInterval(function () {
+          if (!engineReady || !Module._wasm_state) return;
+          const s = Module._wasm_state();
+          if (s !== lastState) {
+            lastState = s;
+            applyGameState(s);
+          }
+        }, 70);
+        window.setInterval(updateDailyFromEngine, 850);
+      }
+
+      // Emscripten Module configuration
+      window.Module = {
+        canvas: canvas,
+        locateFile: function (path) {
+          return path + '?v=7';
+        },
+        setStatus: function (text) {
+          if (!text || engineReady) return;
+          const m = text.match(/([^(]+)\((\d+(?:\.\d+)?)\/(\d+)\)/);
+          if (m) {
+            const frac = parseFloat(m[2]) / Math.max(1, parseFloat(m[3]));
+            const pct = Math.min(20, Math.round(frac * 20));
+            bootStage.textContent = 'DOWNLOADING ENGINE';
+            bootPct.textContent = pct + '%';
+            bootFill.style.width = Math.max(4, pct) + '%';
+            bootBarRole.setAttribute('aria-valuenow', String(pct));
+          }
+        },
+        onAbort: function (what) {
+          showBootError('Engine stopped: ' + String(what || 'unexpected error'));
+        },
+        printErr: function (text) {
+          console.error('[gridlock]', text);
+        }
+      };
+
+      window.addEventListener('error', function (ev) {
+        if (!engineReady) {
+          showBootError(ev.message || 'Script error while loading GRIDLOCK \'02.');
+        }
+      });
+
+      window.addEventListener('unhandledrejection', function (ev) {
+        if (!engineReady) {
+          showBootError(String(ev.reason || 'Failed to load WebAssembly module.'));
+        }
+      });
+    })();
+  </script>
+  <script async src="gridlock.js?v=7"></script>
+</body>
+</html>
