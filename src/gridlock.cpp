@@ -936,7 +936,7 @@ float shadowAt(vec3 p,vec3 n){                     // four cascades, slope-scale
     vec3 q=p+n*baseOff,t=(uSh[c]*vec4(q,1.)).xyz*.5+.5; vec2 e=abs(t.xy-.5); float m=max(e.x,e.y); if(m>.49||t.z>=1.) continue;
     float rad=c==0?2.0:c==1?1.5:c==2?1.2:1.0;
 #ifdef WEBGL2
-    float bias=(c<3?.00078:.00042)+.00062*slope;
+    float bias=(c==0?.035+.055*slope:c==1?.10+.16*slope:c==2?.34+.46*slope:1.9+2.7*slope)/(c<3?1859.:4459.); // metres over the depth range of sunView
 #else
     float bias=(c<3?.00038:.00018)+.00025*slope;
 #endif
@@ -1113,7 +1113,9 @@ void main(){
     if(uCutout>0.?th>uCutout:th<=-uCutout) discard;
   }
 #endif
-  vec3 Ng=normalize(cross(dFdx(vP),dFdy(vP))); vec3 V=uCam-vP; float dist=length(V); V/=dist; if(dot(Ng,V)<0.) Ng=-Ng;
+  vec3 Ng=normalize(cross(dFdx(vP),dFdy(vP))); vec3 V=uCam-vP; float dist=length(V); V/=dist;
+  if(dist<3.) Ng=normalize(vN.xyz);                // this close a pixel is smaller than the steps of a world position, and its derivatives are noise
+  if(dot(Ng,V)<0.) Ng=-Ng;
   vec3 N=normalize(vN.xyz); if(dot(N,Ng)<0.) N=-N;
   int id=vId&255; float par=float((vId>>8)&255)/255.; vec3 alb=vC.rgb; float rough=vC.a, metal=0., em=float((vId>>16)&255)/255.*8.*uGain, alpha=1., spec=.04, clear=0., wrap=0., microAO=1., sheen=0.; vec3 emi=alb*em; vec2 uv=vUV; vec3 wet=vec3(0.),film=vec3(0.);
   vec2 f2=max(abs(dFdx(uv)),abs(dFdy(uv)))+1e-6, fp=max(abs(dFdx(vP.xz)),abs(dFdy(vP.xz))); float fw=max(f2.x,f2.y), fg=max(fp.x,fp.y);     // pixel footprint in uv and on the ground
@@ -1290,7 +1292,7 @@ void main(){
   }
 #endif
 #ifdef P_PANE
-  { vec3 R=reflect(-V,N); float F=.06+.94*pow(1.-clamp(dot(N,V),0.,1.),5.); vec3 c=mix(alb*.25*uPal[16].w,ENV(R,.05),F),dl=vec3(0.),sl=dl; lamps(vP,N,V,.15,0.,dl,sl); c+=uSunCol*pow(max(dot(R,uSun),0.),700.)*5.*shadowAt(vP,N)+sl*.6; oC=out_(c,clamp(F+.16+par,0.,1.)); return; }      // clear panes, blended
+  { vec3 R=reflect(-V,N); float F=.06+.94*pow(1.-clamp(dot(N,V),0.,1.),5.); vec3 c=mix(alb*.25*uPal[16].w,ENV(R,.05),F),dl=vec3(0.),sl=dl; lamps(vP,N,V,.15,0.,dl,sl); c+=uSunCol*pow(max(dot(R,uSun),0.),700.)*5.*shadowAt(vP,N)+sl*.6; oC=out_(c,clamp(F+.16+par,0.,1.)*mix(.22,1.,smoothstep(1.4,2.2,dist))); return; }      // clear panes, blended
 #endif
 
 #ifdef P_BASE
@@ -1309,6 +1311,7 @@ void main(){
   } else if(id==11){ float w=ns(uv*2.3),mR,mA; N=applyMicro(N,uv,5.0,.14,mR,mA); alb=desat(alb,.94)*(.88+.10*w+.08*ns(uv*7.1)); wrap=.30; rough=clamp(.84+.14*mR,.75,.98); spec=.03; sheen=.22; microAO*=mix(.90,1.,mA);           // cloth
   } else if(id==16){ emi=alb*(em+1.9*uGain);             // neon, lamps
   } else if(id==17){                               // car paint under clear coat. Some colours carry flakes, all carry dust near the sills and streaks where the rain ran down
+    if(dist<2.4&&dot(vN.xyz,V)<0.){ oC=out_(vec3(.012,.011,.010),1.); return; }   // the bare inside of a panel, seen past the lining from the driver's seat
     vec3 b=vB; float sat_=max(alb.r,max(alb.g,alb.b)),fl=(vId>>24&1)!=0?step(sat_,.62):0.; clear=1.; rough=max(rough,.36); alb=desat(alb,.94)*(.80+.08*ns(vP.xz*.5));
     float dust=smoothstep(.85,.22,b.y)*(.45+.55*ns(b.xy*vec2(.7,1.3)+b.z)),run=smoothstep(.50,.95,ns(vec2(b.x*2.1+b.z*1.7,b.y*.16+.3)))*smoothstep(.55,.25,abs(N.y)); dust=max(dust,run*.30)*mix(.45,1.,smoothstep(.02,.22,lum(alb))); alb=mix(alb,vec3(.13,.115,.10),dust*.42); clear=1.-dust*.62;
     if(hi&&fl>0.){ alb*=mix(.74,1.22,pow(clamp(dot(N,V),0.,1.),1.4)); metal=.42; rough=.34; float c0=smoothstep(.0035,.0012,length(fwidth(b))); if(c0>0.) alb*=1.+c0*(1.1*step(.955,h21(floor(b.xy*620.)+floor(b.z*620.)*7.))-.05); }
@@ -2729,7 +2732,8 @@ struct Renderer {
   float exposure = .94f, scale = 1;
   std::vector<Puddle> pud;
   vec4 rip[8];
-  const float nearZ = .16f, farZ = 6000;
+  float nearZ = .16f;  // shorter from the driver's seat
+  const float farZ = 6000;
   FrameU fr;
   std::vector<PartV> parts;
   struct Inst {
@@ -5258,8 +5262,71 @@ static int districtAt(vec3 p) {
   return p.x > avX(A3) && n < 51 && n > 40 ? DS_TURTLE : DS_EAST;
 }
 
+// ---- the plan of Riyadh ------------------------------------------------------
+// City blocks between the wide roads of the Al-Tahlia district. The streets, the buildings, the people on the pavements, the parked cars and the map all read it.
+struct RBlock {
+  enum Kind { HOUSES, GARDEN, SHORE, TOWER };
+  float x0, x1, z0, z1;
+  int kind, id;
+  float cut[4];  // how much of each corner a roundabout takes: north-west, north-east, south-east, south-west
+  int main;      // sides on a wide road, where the pavement is deep and the shops are: 1 west 2 east 4 north 8 south
+};
+static const vec2 RING[3] = {{2560, CAUSE_Z0}, {2560, 160}, {2560, CAUSE_Z1}};
+static const std::vector<RBlock> &riyadh() {
+  static const std::vector<RBlock> all = [] {
+    std::vector<RBlock> o;
+    auto put = [&](float x0, float x1, float z0, float z1, int kind, int main) {
+      RBlock b{x0, x1, z0, z1, kind, (int)o.size(), {0, 0, 0, 0}, main};
+      const vec2 c[4] = {{x0, z0}, {x1, z0}, {x1, z1}, {x0, z1}};
+      for (int i = 0; i < 4; i++)
+        for (vec2 r : RING) b.cut[i] = std::max(b.cut[i], 81.f - fabsf(c[i].x - r.x) - fabsf(c[i].y - r.y));
+      if (b.kind == RBlock::HOUSES && (b.id * 7 + 3) % 11 == 0 && !b.cut[0] && !b.cut[1] && !b.cut[2] && !b.cut[3]) b.kind = RBlock::GARDEN;
+      o.push_back(b);
+    };
+    // a rectangle of land cut into nx by nz blocks with lanes between; `main`: which of its sides face a wide road
+    auto field = [&](float x0, float x1, float z0, float z1, int nx, int nz, int main) {
+      const float L = 12, w = (x1 - x0 - L * (nx - 1)) / nx, d = (z1 - z0 - L * (nz - 1)) / nz;
+      for (int j = 0; j < nz; j++)
+        for (int i = 0; i < nx; i++)
+          put(x0 + i * (w + L), x0 + i * (w + L) + w, z0 + j * (d + L), z0 + j * (d + L) + d, RBlock::HOUSES,
+              (i ? 0 : main & 1) | (i < nx - 1 ? 0 : main & 2) | (j ? 0 : main & 4) | (j < nz - 1 ? 0 : main & 8));
+    };
+    field(2272, 2533.8f, -892.5f, -426, 2, 5, 2 | 4);
+    put(2272, 2533.8f, -414, -262, RBlock::TOWER, 2);
+    field(2272, 2533.8f, -250, 135.6f, 2, 4, 2 | 8);
+    field(2272, 2533.8f, 184.4f, 968.5f, 2, 8, 2 | 4 | 8);
+    field(2586.2f, 2738, -892.5f, -370, 1, 5, 1 | 4);
+    field(2586.2f, 2738, -310, 135.6f, 1, 4, 1 | 8);
+    field(2752, 3200.5f, -892.5f, -764, 4, 1, 2 | 4);
+    field(2752, 2932, 80, 135.6f, 2, 1, 8);
+    field(2988, 3200.5f, 80, 135.6f, 2, 1, 2 | 8);
+    field(2586.2f, 3200.5f, 184.4f, 968.5f, 5, 8, 1 | 2 | 4 | 8);
+    for (int k = 0; k < 10; k++) put(3239.5f, 3336, -986 + k * 205.4f, -986 + k * 205.4f + 196, RBlock::SHORE, 1);
+    for (int k = 0; k < 5; k++) {
+      put(2264 + k * 190.f, 2264 + k * 190.f + 182, -987, -931.5f, RBlock::SHORE, 8);
+      put(2264 + k * 190.f, 2264 + k * 190.f + 182, 1007.5f, 1067, RBlock::SHORE, 4);
+    }
+    return o;
+  }();
+  return all;
+}
+static Poly riyadhPad(const RBlock &b, float in = 0) {  // its kerb line, or a line drawn that far inside
+  const float x0 = b.x0 + in, x1 = b.x1 - in, z0 = b.z0 + in, z1 = b.z1 - in, k = in * .586f;
+  float c[4];
+  for (int i = 0; i < 4; i++) c[i] = b.cut[i] > 0 ? std::max(0.f, b.cut[i] - k) : 0;
+  Poly p;
+  if (c[0] > 0) p.push_back({x0, z0 + c[0]});
+  p.push_back({x0 + c[0], z0});
+  p.push_back({x1 - c[1], z0});
+  if (c[1] > 0) p.push_back({x1, z0 + c[1]});
+  p.push_back({x1, z1 - c[2]});
+  if (c[2] > 0) p.push_back({x1 - c[2], z1});
+  p.push_back({x0 + c[3], z1});
+  if (c[3] > 0) p.push_back({x0, z1 - c[3]});
+  return p;
+}
 // ---- roads, lanes and signals ----------------------------------------------
-enum RoadKind { RK_AVENUE, RK_STREET, RK_BROADWAY, RK_BRIDGE, RK_JERSEY };
+enum RoadKind { RK_AVENUE, RK_STREET, RK_BROADWAY, RK_BRIDGE, RK_JERSEY, RK_RIYADH };
 struct Road {
   const char *name;
   RoadKind kind;
@@ -5554,12 +5621,15 @@ struct RoadMap {
       lane.push_back(l);
       return;
     }
-    const vec3 rc{264, 0, -912};
+    vec3 rc{264, 0, -912};
+    float in0 = 6.3f, in1 = 8.9f, sp = 6.5f;
+    for (vec2 q : RING)
+      if (fabsf(node[nd].p.x - q.x) + fabsf(node[nd].p.z - q.y) < 1) rc = {q.x, 0, q.y}, in0 = 24, in1 = 31, sp = 11;
     if (len(node[nd].p - rc) < 1) {  // the rotary: everybody goes counter-clockwise round the column
       auto ang = [&](vec3 p) { return atan2f(p.z - rc.z, p.x - rc.x); };
-      float a0 = ang(p0), sw = a0 - ang(p1), ring = l.idx == 0 ? 6.3f : 8.9f;  // between the column and the crossings, off both
+      float a0 = ang(p0), sw = a0 - ang(p1), ring = l.idx == 0 ? in0 : in1;  // between the column and the crossings, off both
       while (sw <= 0) sw += TAU;
-      l.spd = 6.5f;
+      l.spd = sp;
       const float in = std::min(.6f, sw * .3f), a1 = a0 - in, a2 = a0 - sw + in;
       auto at = [&](float a) { return rc + vec3{cosf(a), 0, sinf(a)} * ring; };
       auto way = [](float a) { return vec3{sinf(a), 0, -cosf(a)}; };
@@ -5757,6 +5827,34 @@ struct RoadMap {
       int seq[5] = {top, e[0], e[1], e[2], end};
       for (int k = 0; k < 4; k++) addRoad("EAST RIVER DR", RK_STREET, {node[seq[k]].p, node[seq[k + 1]].p}, EDR_HW, two, two, 17.f, seq[k], seq[k + 1]);
     }
+    {  // Riyadh: the two causeways carry 59th and 34th Streets across to the roundabouts. The middle of each wide road is left clear for sliding about.
+      const std::vector<float> ry = {11.4f, 17.6f}, tb = {10.2f, 15.8f}, co = {6.2f, 12.6f}, cw = {3.8f, 9.4f};
+      int ring[3], east[3];
+      for (int k = 0; k < 3; k++) {
+        ring[k] = addNode({RING[k].x, 0, RING[k].y}, 44, 44, false);
+        east[k] = addNode({3220, 0, RING[k].y}, 19, k == 1 ? 21 : 19, false);
+      }
+      const int west = addNode({2292, 0, 160}, 6, 6, false);
+      static const int edr[2] = {59, 34};
+      for (int k = 0; k < 2; k++) {
+        const float z = k ? CAUSE_Z1 : CAUSE_Z0;
+        int from = -1;
+        for (int q = 0; q < (int)node.size(); q++)
+          if (fabsf(node[q].p.x - EDR_X) < 1 && fabsf(node[q].p.z - stZ(edr[k])) < 1) from = q;
+        std::vector<vec3> p{node[from].p};
+        for (float x = SHORE_E + 6; x < TAHLIA_X0; x += 17.7f) p.push_back({x, causewayY(x), z});
+        p.push_back({TAHLIA_X0 + 4, 0, z});
+        p.push_back(node[ring[k * 2]].p);
+        addRoad(k ? "34TH ST CAUSEWAY" : "59TH ST CAUSEWAY", RK_BRIDGE, p, CAUSE_HW, cw, cw, 18.f, from, ring[k * 2]);
+        addRoad(k ? "SOUTH CORNICHE" : "NORTH CORNICHE", RK_RIYADH, {node[ring[k * 2]].p, node[east[k * 2]].p}, 18, co, co, 15.f, ring[k * 2], east[k * 2]);
+      }
+      for (int k = 0; k < 2; k++) {
+        addRoad("AL-RIYADH DRIFTWAY", RK_RIYADH, {node[ring[k]].p, node[ring[k + 1]].p}, 22, ry, ry, 15.5f, ring[k], ring[k + 1]);
+        addRoad("EAST DESERT RING", RK_RIYADH, {node[east[k]].p, node[east[k + 1]].p}, 18, co, co, 15.5f, east[k], east[k + 1]);
+      }
+      addRoad("AL-TAHLIA BLVD", RK_RIYADH, {node[west].p, node[ring[1]].p}, 20, tb, tb, 13.f, west, ring[1]);
+      addRoad("AL-TAHLIA BLVD", RK_RIYADH, {node[ring[1]].p, node[east[1]].p}, 20, tb, tb, 14.f, ring[1], east[1]);
+    }
     connect();
     bin.assign(BX * BZ, {});
     for (int id = 0; id < (int)lane.size(); id++) {
@@ -5824,9 +5922,9 @@ static RoadMap gMap;
 // ---- printing for vehicles ---------------------------------------------------
 // Plates, liveries, badges, dials and cracked glass, painted once into the shared atlas before the meshes are built.
 struct CarSigns {
-  static const int PLATES = 16;
+  static const int PLATES = 20;  // the last four are Saudi
   inline static vec4 plate[PLATES], cabDoor, cabRoof[2], cabMedal, cabAd[3], copDoor, copRear, copRoof, truck[4], truckRear, van[4], busAd[4], busDest[3],
-      busNum, dials, radio, crack, shard, badge[8];
+      busNum, dials, radio, crack, shard, badge[9];
   static std::string serial(Rng &r, const char *f) {
     std::string s;
     for (; *f; f++) s += *f == 'A' ? (char)"ABCDEFGHJKLMNPRSTUVWXYZ"[r.i(23)] : *f == '0' ? (char)('0' + r.i(10)) : *f;
@@ -5932,6 +6030,18 @@ struct CarSigns {
       });
     for (int i = 0; i < PLATES; i++)
       plate[i] = A.add(192, 96, [&](Paint &p) {  // New York 1986 white and 2001 blue bands, New Jersey fade, taxi and commercial
+        if (i >= 16) {
+          static const char *ar[4] = {"ط ر ب   ٧٢٥٣", "ح ل و   ١٢٠٨", "س ر ع   ٥٥٠٥", "ن ج د   ٩٠٩٠"}, *en[4] = {"7253  TRB", "1208  HLW", "5505  SRA", "9090  NJD"};
+          p.all(0xf6f5f0);
+          p.text(ar[i - 16], F_HELV, 34, 84, 70, 0x101014, 150);
+          p.text(en[i - 16], F_HELV, 32, 84, 25, 0x101014, 150);
+          p.fill(0x101014, 4, 46, 160, 3);
+          p.fill(0x101014, 164, 2, 3, 92);
+          p.disc(0x1c7a44, 179, 76, 8);
+          for (int k = 0; k < 3; k++) p.text(k == 0 ? "K" : k == 1 ? "S" : "A", F_HELV, 17, 179, 52 - k * 18, 0x101014, 20);
+          p.frame(0x2a2a2c, 1, 3);
+          return;
+        }
         bool nj = i == 5 || i == 10 || i == 13, taxi = i >= 14, old = i % 3 == 0;
         if (nj) {
           for (int k = 0; k < 96; k++) {
@@ -6099,9 +6209,9 @@ struct CarSigns {
       p.text("HOW'S MY DRIVING?", F_COND, 36, 150, 74, 0x18181a, 290);
       p.text("555-0100  UNIT 27", F_HELV, 24, 150, 32, 0x18181a, 290);
     });
-    static const char *bn[] = {"REGAL", "Senator", "pico 1.6", "VESPER", "BANDIT", "TAMARACK", "Regent", "WORKHORSE"};
-    static const char *bf[] = {F_COPPER, F_BRUSH, F_HELV, F_FUTURA, F_IMPACT, F_FUTURA, F_BRUSH, F_IMPACT};
-    for (int i = 0; i < 8; i++) badge[i] = A.add(190, 40, [&](Paint &p) { p.text(bn[i], bf[i], i == 1 || i == 6 ? 40 : 30, 95, 20, 0xdfe3e6, 182); });
+    static const char *bn[] = {"REGAL", "Senator", "pico 1.6", "VESPER", "BANDIT", "TAMARACK", "Regent", "WORKHORSE", "ITTIFAQ  V6"};
+    static const char *bf[] = {F_COPPER, F_BRUSH, F_HELV, F_FUTURA, F_IMPACT, F_FUTURA, F_BRUSH, F_IMPACT, F_FUTURA};
+    for (int i = 0; i < 9; i++) badge[i] = A.add(190, 40, [&](Paint &p) { p.text(bn[i], bf[i], i == 1 || i == 6 ? 40 : 30, 95, 20, 0xdfe3e6, 182); });
   }
 };
 // ---- printing for the police: the helicopter, the armoured trucks, the barriers ----
@@ -14223,7 +14333,7 @@ struct Kit {
     };
     for (size_t id = 0; id < gMap.road.size(); id++) {
       const Road &q = gMap.road[id];
-      if (q.kind == RK_BRIDGE || q.kind == RK_JERSEY) continue;
+      if (q.kind == RK_BRIDGE || q.kind == RK_JERSEY || q.kind == RK_RIYADH) continue;
       vec3 a = q.p[0], b = q.p.back();
       if (std::max(a.x, b.x) < x0 - 20 || std::min(a.x, b.x) > x1 + 20 || std::max(a.z, b.z) < z0 - 20 || std::min(a.z, b.z) > z1 + 20) continue;
       vec3 d = b - a;
@@ -28663,7 +28773,100 @@ struct Kit {
           if (!((r + c) & 1)) star(p, 0xf0ece2, (c + 1) * cw / 10, 500 - ch + (r + 1) * ch / 12, 6.4f, 5, .42f, 0);
     });
   }
+  // Shop fronts of Tahlia Street, two languages to a sign, the lattice screens and the murals.
+  inline static vec4 tSuq[24], tLattice[3], tWallArt[4];
+  void paintRiyadh() {
+    auto &A = gAtlas;
+    struct Suq {
+      const char *ar, *en;
+      unsigned bg, fg, hi;
+    };
+    static const Suq suq[24] = {{"قهوة مزاج", "MAZAJ COFFEE", 0x12312e, 0xf4ead6, 0xe8a24a},
+                                {"كرك كورنر", "KARAK CORNER", 0xe0592a, 0xfff3dc, 0x2a1410},
+                                {"شاورما الحي", "SHAWARMA HAYY", 0xb8202c, 0xffffff, 0xffc83c},
+                                {"برجر ٩٢", "BURGER 92", 0x111114, 0xffd23c, 0xe8452c},
+                                {"تمرة", "TAMRA DATES", 0x5a2a1c, 0xf6dcb0, 0xd8873a},
+                                {"عود وعطر", "OUD & ATTAR", 0x24123a, 0xe6c88a, 0xa06ad8},
+                                {"ورق", "WARAQ BOOKS", 0xf2efe6, 0x1c3c5c, 0xe0592a},
+                                {"حلا", "HALA SWEETS", 0xf28ca6, 0xffffff, 0x7c1c44},
+                                {"صيدلية", "PHARMACY 24", 0x0c8a5a, 0xffffff, 0xd6ffe8},
+                                {"بقالة الركن", "CORNER BAQALA", 0x1c6cc0, 0xffffff, 0xffd23c},
+                                {"كبسة بيتنا", "KABSA HOUSE", 0xf0a818, 0x3a1408, 0xb8202c},
+                                {"نظارات", "NAZZARAT OPTICS", 0xffffff, 0x101418, 0x18a0b4},
+                                {"نادي شدة", "SHADDA GYM", 0x0c0e12, 0xc8f03c, 0xc8f03c},
+                                {"عصير فرش", "FRESH ASEER", 0x7cc83c, 0xffffff, 0xf0641c},
+                                {"مشاوي", "MASHAWI GRILL", 0x2c1a14, 0xff8a3c, 0xffd23c},
+                                {"أبعاد", "ABAAD GALLERY", 0xe9e4da, 0x16161a, 0xe8452c},
+                                {"سينما الرياض", "CINEMA RIYADH", 0x3c0c5c, 0xffffff, 0xff4ca0},
+                                {"زينة السيارات", "ZEENA AUTO", 0x14181c, 0xffffff, 0x2ab4ff},
+                                {"بوظة", "BOUZA GELATO", 0x8ce0d8, 0x7c1c44, 0xffffff},
+                                {"فرن البيتزا", "PIZZA FURN", 0x1c4c30, 0xffffff, 0xe8452c},
+                                {"جوالات", "JAWAL PHONES", 0x4a2ad0, 0xffffff, 0x50f0e0},
+                                {"أزياء ليلى", "LAYLA FASHION", 0x0e0e10, 0xf0d8c8, 0xd89a80},
+                                {"حلاق النخبة", "NUKHBA BARBER", 0x0c3c6c, 0xffffff, 0xe83c3c},
+                                {"ورد", "WARD FLOWERS", 0xf6e6ea, 0xb01c5c, 0x3c9c5c}};
+    for (int i = 0; i < 24; i++) {
+      const Suq &s = suq[i];
+      tSuq[i] = A.add(512, 86, [&](Paint &p) {
+        p.all(s.bg);
+        const int f = i % 4;
+        if (f == 0) p.fill(s.hi, 0, 0, 512, 7);
+        if (f == 1) p.fill(s.hi, 0, 0, 14, 86), p.fill(s.hi, 498, 0, 14, 86);
+        if (f == 2) p.disc(s.hi, 256, 43, 9);
+        if (f == 3) p.fill(s.hi, 250, 14, 4, 58);
+        p.text(s.ar, F_HELV, 50, 378, 45, s.fg, 226);
+        p.text(s.en, i % 3 == 0 ? F_COND : i % 3 == 1 ? F_IMPACT : F_HELV, 36, 130, 43, s.fg, 226);
+      });
+    }
+    // three lattices: eight-pointed stars, the triangles of Najd, and tall leaves
+    static const unsigned metal[3] = {0x9a6a3a, 0xe6e2da, 0x7c4a2c}, hole[3] = {0x20140c, 0x2a4a58, 0x170e08};
+    for (int k = 0; k < 3; k++)
+      tLattice[k] = A.add(256, 256, [&](Paint &p) {
+        p.all(metal[k]);
+        for (int y = 0; y < 4; y++)
+          for (int x = 0; x < 4; x++) {
+            const float cx = x * 64 + 32.f, cy = y * 64 + 32.f;
+            if (k == 0) {
+              std::vector<vec2> s;
+              for (int i = 0; i < 16; i++) {
+                const float a = TAU * i / 16, r = i & 1 ? 17.f : 26.f;
+                s.push_back({cx + cosf(a) * r, cy + sinf(a) * r});
+              }
+              p.poly(hole[k], s);
+              p.disc(metal[k], cx, cy, 7);
+              for (float e : {-1.f, 1.f}) p.poly(hole[k], {{cx + 32 * e, cy + 23}, {cx + 32 * e + 9, cy + 32}, {cx + 32 * e, cy + 41}, {cx + 32 * e - 9, cy + 32}});
+            } else if (k == 1) {
+              const float u = (x + y) & 1 ? 1.f : -1.f;
+              p.poly(hole[k], {{cx - 25, cy - 21 * u}, {cx + 25, cy - 21 * u}, {cx, cy + 22 * u}});
+            } else
+              for (float e : {-16.f, 16.f}) p.poly(hole[k], {{cx + e, cy - 29}, {cx + e + 10, cy}, {cx + e, cy + 29}, {cx + e - 10, cy}});
+          }
+      });
+    static const unsigned wall[4][5] = {{0x143a5a, 0xf0a030, 0xe0502c, 0x18a0a0, 0xf6ead2},
+                                        {0x4a1c5c, 0xf06a8a, 0xffc23c, 0x2ac0b0, 0xfff0dc},
+                                        {0x0e5048, 0xf4c84a, 0xe87040, 0xf6efe0, 0x8adcc8},
+                                        {0xe8643c, 0x1c2c54, 0xffd060, 0xfff2e0, 0x2aa0c4}};
+    static const char *word[4] = {"الرياض", "يا هلا", "درب", "نجد"};
+    for (int k = 0; k < 4; k++)
+      tWallArt[k] = A.add(384, 512, [&](Paint &p) {
+        const unsigned *c = wall[k];
+        p.all(c[0]);
+        p.disc(c[1], k & 1 ? 270 : 120, 330, 96);
+        for (int i = 0; i < 4; i++) {  // dunes, or a skyline
+          std::vector<vec2> s{{0, 0}};
+          for (int q = 0; q <= 16; q++) s.push_back({q * 24.f, 200.f - i * 46 + 30 * sinf(q * .42f + i * 1.9f + k)});
+          s.push_back({384, 0});
+          p.poly(c[1 + (i + 1) % 4], s);
+        }
+        for (int i = 0; i < 12; i++) {  // a band of woven triangles top and bottom
+          p.poly(c[2 + i % 3], {{i * 32.f, 476}, {i * 32.f + 32, 476}, {i * 32.f + 16, 508}});
+          p.poly(c[4 - i % 3], {{i * 32.f, 34}, {i * 32.f + 32, 34}, {i * 32.f + 16, 4}});
+        }
+        p.text(word[k], F_HELV, 118, 192, 404, c[4], 340, 0, c[0], 10);
+      });
+  }
   void paintTahlia() {
+    paintRiyadh();
     auto &A = gAtlas;
     tTahlia[0] = A.add(640, 140, [](Paint &p) {
       highway(p, 0x0b5d34, {{"AL-TAHLIA BLVD", 54}, {"RIYADH DRIFT DISTRICT", 30}}, "WIDE DRIFT ZONE");
@@ -28708,29 +28911,40 @@ struct Kit {
   }
   void datePalm(float x, float y, float z, float h, bool fine) {
     MB m = mb();
-    int segs = fine ? 5 : 3;
-    float leanX = sinf(x * .17f + z * .11f) * .45f, leanZ = cosf(x * .13f - z * .19f) * .45f;
-    m.st = S(0x7c5a3c, M_STONE, .92f, 0, .5f);
+    const int segs = fine ? 5 : 2;
+    const float leanX = sinf(x * .17f + z * .11f) * .45f, leanZ = cosf(x * .13f - z * .19f) * .45f;
+    m.st = S(0x6e5540, M_STONE, .95f, 0, .5f);
     for (int i = 0; i < segs; i++) {
       float t0 = (float)i / segs, t1 = (float)(i + 1) / segs;
-      vec3 a{x + leanX * t0 * t0, y + h * t0, z + leanZ * t0 * t0};
-      vec3 b{x + leanX * t1 * t1, y + h * t1, z + leanZ * t1 * t1};
-      m.cyl(a, b, lerp(.36f, .20f, t0), lerp(.36f, .20f, t1), fine ? 7 : 5);
+      vec3 a{x + leanX * t0 * t0, y + h * t0, z + leanZ * t0 * t0}, b{x + leanX * t1 * t1, y + h * t1, z + leanZ * t1 * t1};
+      m.cyl(a, b, lerp(.34f, .22f, t0) + (fine ? .05f : 0), lerp(.34f, .22f, t1), fine ? 7 : 4, false);
     }
-    vec3 top{x + leanX, y + h, z + leanZ};
-    m.st = S(0x3a6e2e, M_LEAF, .82f);
-    int fronds = fine ? 8 : 5;
-    for (int i = 0; i < fronds; i++) {
-      float a = TAU * i / fronds + (x + z) * .03f;
-      vec3 d{cosf(a), 0, sinf(a)}, s{-d.z, 0, d.x};
-      vec3 p1 = top + d * 1.4f + vec3{0, .85f, 0};
-      vec3 p2 = top + d * 3.1f + vec3{0, .15f, 0};
-      vec3 p3 = top + d * 4.2f + vec3{0, -.95f, 0};
-      m.quad(top - s * .22f, top + s * .22f, p1 + s * .42f, p1 - s * .42f);
-      m.quad(p1 - s * .42f, p1 + s * .42f, p2 + s * .34f, p2 - s * .34f);
-      m.quad(p2 - s * .34f, p2 + s * .34f, p3 + s * .08f, p3 - s * .08f);
+    const vec3 top{x + leanX, y + h, z + leanZ};
+    const int fronds = fine ? 22 : 8, S_ = fine ? 4 : 2;
+    for (int i = 0; i < fronds; i++) {  // two tiers: the young ones stand up, the old ones hang
+      const float a = i * 2.39996f + (x + z) * .03f, up = 1.25f - 1.75f * i / fronds, L = lerp(3.0f, 3.9f, h1i(i * 7 + (int)x));
+      const vec3 d{cosf(a), 0, sinf(a)}, s{-d.z, 0, d.x};
+      m.st = S(rgb(i & 1 ? 0x4a7a30 : 0x5c8c38) * (1 - .25f * i / fronds), M_CLOTH, .85f);
+      auto at = [&](float t) { return top + d * (L * (t - .12f * t * t)) + vec3{0, L * (up * t * .62f - .82f * t * t), 0}; };
+      auto wd = [&](float t) { return (.10f + .62f * sinf(std::min(1.f, t * 1.12f + .10f) * PI * .92f)) * (fine ? .75f : 1.1f); };
+      for (int q = 0; q < S_; q++) {
+        const float t0 = (float)q / S_, t1 = (q + 1.f) / S_;
+        const vec3 p = at(t0), n = at(t1), dn{0, -.45f, 0};
+        const float w0 = wd(t0), w1 = q == S_ - 1 ? .03f : wd(t1);
+        for (float e : {-1.f, 1.f}) {  // a leaf folded along its spine, seen from both sides
+          const vec3 o0 = p + s * (e * w0) + dn * w0, o1 = n + s * (e * w1) + dn * w1;
+          if (e > 0)
+            m.quad(p, n, o1, o0), m.quad(p, o0, o1, n);
+          else
+            m.quad(p, o0, o1, n), m.quad(p, n, o1, o0);
+        }
+      }
     }
-    if (fine) solid(SOL_CYL, {x, 0, z}, {.38f, 0, .38f}, 0, y, y + h * .8f, y + h * .8f, SF_WOOD, true);
+    if (fine) {
+      m.st = S(0xb0702c, M_PLAIN, .8f);
+      for (int i = 0; i < 4; i++) m.ball(top + vec3{cosf(i * 1.7f) * .42f, -.55f, sinf(i * 1.7f) * .42f}, {.16f, .34f, .16f}, 5, 4);
+      solid(SOL_CYL, {x, 0, z}, {.38f, 0, .38f}, 0, y, y + h * .8f, y + h * .8f, SF_WOOD, true);
+    }
   }
   void saudiLamp(float x, float y, float z, float yaw, bool fine) {
     MB m = mb();
@@ -28747,7 +28961,7 @@ struct Kit {
     }
     if (fine) {
       solidBox({x - .26f, y, z - .26f}, {x + .26f, y + 6.5f, z + .26f}, SF_METAL, true);
-      lights.push_back({{x, y + 8.6f, z}, {1.0f, .82f, .48f}, 24.f, 1.35f});
+      lights.push_back({{x - cosf(yaw) * 4, y + 8.6f, z - sinf(yaw) * 4}, {1.0f, .84f, .56f}, 36.f, 2.6f});
     }
   }
   void causeway(int idx, bool fine) {
@@ -28835,26 +29049,566 @@ struct Kit {
   }
   void causewayNear(int idx) { causeway(idx, true); }
   void causewayFar(int idx) { causeway(idx, false); }
-  // ---- Al-Tahlia / Riyadh Saudi Drift District (6 x 10 streaming tiles) ----
-  static bool tahliaRoad(float x, float z) {
-    // 3 Grand Palm-Fountain Roundabouts (R = 54m blacktop apron)
-    for (float rz : {CAUSE_Z0, 160.f, CAUSE_Z1})
-      if (len(vec2{x - 2560.f, z - rz}) < 54.f) return true;
-    // 44m-wide Riyadh Drift Straight (x = 2538..2582)
-    if (fabsf(x - 2560.f) <= 22.f && z >= CAUSE_Z0 - 18.f && z <= CAUSE_Z1 + 18.f) return true;
-    // 40m-wide Al-Tahlia Blvd (z = 140..180)
-    if (fabsf(z - 160.f) <= 20.f && x >= TAHLIA_X0 && x <= 3240.f) return true;
-    // 36m-wide South & North Corniche Driftways
-    if ((fabsf(z - CAUSE_Z1) <= 18.f || fabsf(z - CAUSE_Z0) <= 18.f) && x >= TAHLIA_X0 && x <= 3240.f) return true;
-    // 36m-wide East Desert Ring (x = 3202..3238)
-    if (fabsf(x - 3220.f) <= 18.f && z >= CAUSE_Z0 - 18.f && z <= CAUSE_Z1 + 18.f) return true;
-    // Hajwala Drift & Stunt Arena mega-pad + 40m wide feeder entries
-    if (x >= 2750.f && x <= 3180.f && z >= -750.f && z <= 70.f) return true;
-    if (x >= 2560.f && x <= 2765.f && fabsf(z - (-340.f)) <= 22.f) return true;
-    if (z >= 60.f && z <= 170.f && fabsf(x - 2960.f) <= 22.f) return true;
-    if (x >= 3170.f && x <= 3220.f && fabsf(z - (-340.f)) <= 22.f) return true;
-    return false;
+  static mat4 wallAt(vec3 o, vec3 r) {  // wall space: x along r, y up, z out of the wall
+    mat4 X = mat4();
+    X.m[0] = r.x, X.m[2] = r.z;
+    X.m[8] = -r.z, X.m[10] = r.x;
+    X.m[12] = o.x, X.m[13] = o.y, X.m[14] = o.z;
+    return X;
   }
+  struct Sides {
+    vec3 o, r;
+    float w;
+    int bit;
+  };
+  static std::array<Sides, 4> around(vec3 lo, vec3 hi) {  // bits as in RBlock::main
+    return {{{{lo.x, lo.y, hi.z}, {1, 0, 0}, hi.x - lo.x, 8}, {{hi.x, lo.y, lo.z}, {-1, 0, 0}, hi.x - lo.x, 4}, {{hi.x, lo.y, hi.z}, {0, 0, -1}, hi.z - lo.z, 2}, {{lo.x, lo.y, lo.z}, {0, 0, 1}, hi.z - lo.z, 1}}};
+  }
+  static Finish bronze() { return S(0x94683c, M_METAL, .34f, 0, .72f); }
+  static Finish led(unsigned c = 0xffc878, float e = .55f) { return S(c, M_GLOW, .3f, e); }
+  // A row of shops: glass onto a lit room, a sign in two languages, a bronze canopy with a line of light under its edge.
+  void suq(MB &m, float W, float G, Rng &r, unsigned stone, unsigned accent, bool fine, bool deep) {
+    const int n = std::max(1, (int)roundf(W / r.r(7.f, 9.5f)));
+    const float w = W / n;
+    static const uint8_t room[24] = {2, 8, 8, 2, 4, 10, 11, 8, 4, 0, 2, 10, 13, 8, 2, 9, 3, 13, 8, 2, 3, 10, 12, 11};
+    for (int i = 0; i < n; i++) {
+      const float a = i * w + .35f, b = (i + 1) * w - .35f, c = (a + b) * .5f;
+      const int k = r.i(24);
+      const float u = (room[k] + 14 * r.i(3)) * 25.2f + r.r(2.7f, 10);
+      m.st = S(0xffffff, M_SHOPWIN, .1f);
+      m.quadUV({a, 0, -.10f}, {b, 0, -.10f}, {b, 2.75f, -.10f}, {a, 2.75f, -.10f}, {u, 0, u + b - a, 2.75f});
+      m.st = bronze();
+      m.quad({a, 2.75f, -.08f}, {b, 2.75f, -.08f}, {b, 3.45f, -.08f}, {a, 3.45f, -.08f});
+      const float sw = std::min(b - a, 6.6f), sh = sw * 86 / 512.f;
+      m.st = S({.92f, .92f, .92f}, M_SIGN, .5f, .30f, 1);
+      m.quadUV({c - sw * .5f, 3.95f, .12f}, {c + sw * .5f, 3.95f, .12f}, {c + sw * .5f, 3.95f + sh, .12f}, {c - sw * .5f, 3.95f + sh, .12f}, tSuq[k]);
+      if (!fine) continue;
+      m.st = bronze();
+      const float dx = r.chance(.5f) ? a + .5f : b - 1.7f;
+      for (float q : {a, dx, dx + 1.2f, b}) m.bbox({q - .04f, 0, -.12f}, {q + .04f, 2.8f, .02f}, 16 | 12);
+      if (r.chance(.42f)) {  // an awning in the colour of the shop
+        const unsigned cl[] = {0xe0592a, 0x18a0a0, 0xf0a818, 0xb01c5c, 0xf4efe4, 0x4a2ad0};
+        m.st = S(cl[r.i(6)], M_CLOTH, .85f);
+        m.quad({a, 2.75f, 2.0f}, {b, 2.75f, 2.0f}, {b, 3.35f, .05f}, {a, 3.35f, .05f});
+        m.quad({b, 2.73f, 2.0f}, {a, 2.73f, 2.0f}, {a, 3.33f, .05f}, {b, 3.33f, .05f});
+        m.quad({a, 2.52f, 2.0f}, {b, 2.52f, 2.0f}, {b, 2.75f, 2.0f}, {a, 2.75f, 2.0f});
+      }
+      if (deep && r.chance(.5f)) terrace(m, a + .3f, b - .3f, r);
+    }
+    m.st = S(stone, M_STONE, .8f, 0, .9f);
+    for (int i = 0; i <= n; i++) m.bbox({std::max(0.f, i * w - .35f), 0, -.3f}, {std::min(W, i * w + .35f), 3.6f, .10f}, 16 | 12);
+    flatWall(m, 0, W, 3.6f, G);
+    m.st = bronze();
+    m.bbox({0, 3.42f, -.1f}, {W, 3.66f, 1.35f}, 16);
+    m.st = led(accent, .7f);
+    m.bbox({.05f, 3.36f, 1.22f}, {W - .05f, 3.42f, 1.36f}, 8 | 16);
+  }
+  void terrace(MB &m, float a, float b, Rng &r) {  // tables out on the pavement
+    const unsigned um[] = {0xf4efe4, 0xe0592a, 0x18a0a0, 0xf0a818, 0x7a1c4c};
+    const unsigned c = um[r.i(5)];
+    for (float x = a + 1; x < b - .6f; x += 2.7f) {
+      const float z = 3.2f;
+      m.st = S(0xefe9dc, M_STONE, .5f);
+      m.cyl({x, .70f, z}, {x, .75f, z}, .40f, .40f, 10);
+      m.st = S(0x2a2624, M_METAL, .5f);
+      m.cyl({x, 0, z}, {x, .70f, z}, .035f, .035f, 5, false);
+      for (float s : {-1.f, 1.f}) {
+        m.st = S(c, M_CLOTH, .8f);
+        m.bbox({x + s * .78f - .22f, .42f, z - .22f}, {x + s * .78f + .22f, .50f, z + .22f});
+        m.bbox({x + s * 1.0f - .03f, .50f, z - .22f}, {x + s * 1.0f + .03f, .92f, z + .22f});
+        m.st = S(0x2a2624, M_METAL, .5f);
+        m.bbox({x + s * .78f - .18f, 0, z - .18f}, {x + s * .78f + .18f, .42f, z + .18f}, 12);
+      }
+      if (r.chance(.6f)) {
+        m.st = S(0xd8d4c8, M_METAL, .4f, 0, .5f);
+        m.cyl({x, .7f, z}, {x, 2.75f, z}, .03f, .03f, 5, false);
+        m.st = S(c, M_CLOTH, .9f);
+        const vec3 t{x, 2.75f, z};
+        for (int i = 0; i < 4; i++) {
+          const float p = TAU * i / 4 + PI / 4, q = p + PI / 2, R_ = 1.75f;
+          vec3 A{x + cosf(p) * R_, 2.3f, z + sinf(p) * R_}, B{x + cosf(q) * R_, 2.3f, z + sinf(q) * R_};
+          m.quad(B, A, t, t);
+          m.quad(A, B, t, t);
+        }
+      }
+    }
+  }
+  // One building. st: 0 fins 1 floating slabs 2 lattice 3 Najd 4 balconies 5 tower. shops: sides with shops, wide: those with a deep pavement.
+  void riyadhHouse(vec3 lo, vec3 hi, int st, int nF, int shops, int wide, int seed, bool fine) {
+    Rng r(seed);
+    MB m = mb();
+    const float G = 5.2f, F = 3.9f, H = lo.y + G + nF * F, y0 = lo.y + G;
+    static const unsigned pale[] = {0xf2efe8, 0xe6e3dc, 0xd8d8d6, 0xf6f1e4, 0xc9cdd0}, warm[] = {0xc8694a, 0xd9a07c, 0xf0dcc8, 0xb4583c, 0xe8c0a0},
+                          pop[] = {0x18989a, 0xe8643c, 0xf0a828, 0x7448b0, 0x3c94d4, 0xd43c74, 0x3ca06c}, glow[] = {0xffc878, 0xffc878, 0x50e0e0, 0xff7cc0, 0xffa040, 0x9c8cff};
+    const unsigned stone = st == 3 ? warm[r.i(5)] : pale[r.i(5)], accent = glow[r.i(6)], col = pop[r.i(7)];
+    const float tint = (st == 0 ? (r.chance(.5f) ? 5 : 1) : st == 1 ? (r.chance(.5f) ? 0 : 5) : st == 5 ? (r.chance(.6f) ? 5 : 0) : 2) / 8.f, id = (seed % 83 + 1) * 64.f;
+    auto curtain = [&](MB &q, float x0, float x1, float a, float b, float z, float W) {  // glass, whole bays wide
+      const float k = std::max(1.f, roundf(W / 1.6f)) * 1.6f / W;
+      q.st = S(0x9aa4a8, M_CURTAIN, .1f, 0, tint);
+      q.quadUV({x0, a, z}, {x1, a, z}, {x1, b, z}, {x0, b, z}, {id + x0 * k, a - G, id + x1 * k, b - G});
+    };
+    const float S1 = H - lo.y, step = fine ? 1.f : 2.f;
+    for (const Sides &s : around(lo, hi)) {
+      m.X = wallAt(s.o, s.r);
+      const float W = s.w;
+      if (shops & s.bit)
+        suq(m, W, G, r, stone, accent, fine, wide & s.bit);
+      else {
+        m.st = S(rgb(stone) * .86f, M_STONE, .85f, 0, .9f);
+        flatWall(m, 0, W, 0, G);
+        if (fine && W > 9) decal(m, {W * .5f - 2.1f, .2f, .02f}, {4.2f, 0, 0}, {0, 4.6f, 0}, tWallArt[(seed + s.bit) & 3]);
+      }
+      if (st == 0) {
+        curtain(m, 0, W, G, S1, 0, W);
+        m.st = bronze();
+        const int n = std::max(2, (int)roundf(W / (2.4f * step)));
+        for (int i = 0; i <= n; i++) {
+          const float x = W * i / n;
+          m.bbox({x - .07f, G, 0}, {x + .07f, S1 + .9f, .62f}, 16 | 4);
+        }
+        for (int f = 0; f <= nF; f += 3) m.bbox({0, G + f * F - .14f, 0}, {W, G + f * F + .14f, .30f}, 16);
+        m.st = led(accent, .6f);
+        m.bbox({0, S1 + .55f, .02f}, {W, S1 + .68f, .10f}, 16);
+      } else if (st == 1) {
+        curtain(m, 0, W, G, S1, 0, W);
+      } else if (st == 2) {
+        curtain(m, 0, W, G, S1, 0, W);
+        const float P = F * step;
+        const int nx = std::max(1, (int)roundf(W / P)), ny = std::max(1, (int)roundf((S1 - G) / P));
+        const int k = seed % 3;
+        const float pw = W / nx, ph = (S1 - G) / ny;
+        for (int j = 0; j < ny; j++)
+          for (int i = 0; i < nx; i++) {
+            if (h1i(seed + s.bit * 77 + j * 31 + i * 7) < .30f) continue;
+            const float a = i * pw + .06f, b = (i + 1) * pw - .06f, c = G + j * ph + .06f, d = G + (j + 1) * ph - .06f;
+            m.st = S({.86f, .86f, .86f}, M_SIGN, .45f, .04f, 1);
+            m.quadUV({a, c, .52f}, {b, c, .52f}, {b, d, .52f}, {a, d, .52f}, tLattice[k]);
+            if (fine) {
+              m.st = S(k == 1 ? 0xd8d4cc : 0x6a4628, M_METAL, .4f, 0, .5f);
+              m.bbox({a, c, .44f}, {b, d, .51f}, 16 | 32);
+            }
+          }
+        m.st = led(accent, .6f);
+        m.bbox({0, G - .02f, .05f}, {W, G + .10f, .50f}, 16);
+      } else if (st == 3) {
+        m.st = S(stone, M_STONE, .9f, 0, 1);
+        flatWall(m, 0, W, G, S1);
+        const int n = std::max(1, (int)(W / (3.1f * step)));
+        for (int f = 0; f < nF; f++)
+          for (int i = 0; i < n; i++) {
+            const float c = W * (i + .5f) / n, y = G + f * F, hw = (f + i + seed) % 4 == 0 ? .95f * step : .48f * step, x = c - hw;
+            if (fine) {
+              m.st = S(rgb(stone) * 1.12f, M_STONE, .8f, 0, 1);
+              m.bbox({x - .16f, y + .55f, 0}, {c + hw + .16f, y + 3.25f, .14f}, 16 | 32);
+              m.st = S(col, M_PLAIN, .6f);
+              m.bbox({x - .16f, y + 3.02f, 0}, {c + hw + .16f, y + 3.25f, .18f}, 16);
+            }
+            curtain(m, x, c + hw, y + 1.02f, y + 3.02f, .03f, W);
+          }
+        m.st = led(0xffb060, .5f);  // a row of small triangles under the parapet
+        const int t = (int)(W / (1.5f * step));
+        for (int i = 0; i < t; i++) {
+          const float c = W * (i + .5f) / t;
+          m.quad({c - .30f, S1 - .95f, .03f}, {c + .30f, S1 - .95f, .03f}, {c, S1 - .42f, .03f}, {c, S1 - .42f, .03f});
+        }
+        m.st = S(rgb(stone) * 1.12f, M_STONE, .85f, 0, 1);
+        const int q = std::max(2, (int)(W / (2.2f * step)));
+        for (int i = 0; i < q; i++) {
+          const float c = W * (i + .5f) / q;
+          m.bbox({c - .55f, S1 + .9f, -.35f}, {c + .55f, S1 + 1.35f, 0}, 4);
+          m.bbox({c - .25f, S1 + 1.35f, -.35f}, {c + .25f, S1 + 1.8f, 0}, 4);
+        }
+      } else if (st == 4) {
+        m.st = S(stone, M_STONE, .8f, 0, .9f);
+        flatWall(m, 0, W, G, S1);
+        const int n = std::max(1, (int)roundf(W / 5.4f));
+        const float w = W / n;
+        for (int f = 0; f < nF; f++)
+          for (int i = 0; i < n; i++) {
+            const float a = i * w + .5f, b = (i + 1) * w - .5f, y = G + f * F;
+            curtain(m, a, b, y + 1.05f, y + 3.7f, .03f, W);
+            if ((i + f) % 3 == 0) {
+              m.st = S(rgb(col) * r.r(.85f, 1.1f), M_PLAIN, .55f);
+              m.quad({b - 1.3f, y + .05f, .06f}, {b, y + .05f, .06f}, {b, y + F - .05f, .06f}, {b - 1.3f, y + F - .05f, .06f});
+            }
+            if ((i * 2 + f + seed) % 3) {
+              m.st = S(0xf6f4ee, M_STONE, .7f, 0, .9f);
+              m.bbox({a - .1f, y + .0f, 0}, {b + .1f, y + .22f, 1.5f}, 16);
+              m.st = (i + f) & 1 ? S(col, M_PLAIN, .5f) : bronze();
+              m.bbox({a - .1f, y + .22f, 1.38f}, {b + .1f, y + 1.15f, 1.46f}, 4);
+              if (fine && r.chance(.45f)) foliage(m, {r.r(a + .4f, b - .4f), y + 1.1f, 1.3f}, {.8f, .35f, .3f}, 9, r, .26f, .25f);
+            }
+          }
+        m.st = led(accent, .5f);
+        m.bbox({0, S1 + .55f, .02f}, {W, S1 + .68f, .10f}, 16);
+      } else {
+        curtain(m, 0, W, G, G + 2 * F, 0, W);
+        m.st = bronze();
+        m.bbox({0, G + 2 * F - .2f, -.1f}, {W, G + 2 * F + .9f, .5f});
+      }
+    }
+    m.X = mat4();
+    if (st == 1)
+      for (int f = 0; f <= nF; f++) {  // floors that reach out past the glass, one now and then further than the rest
+        const float o = 1.15f + .9f * (h1i(seed + f * 13) > .62f), y = y0 + f * F;
+        m.st = S(stone, M_STONE, .6f, 0, 1);
+        m.bbox({lo.x - o, y - .22f, lo.z - o}, {hi.x + o, y + .26f, hi.z + o});
+        if (f % 2 == 0 || f == nF) {
+          m.st = led(accent, .55f);
+          m.bbox({lo.x - o + .10f, y - .30f, lo.z - o + .10f}, {hi.x + o - .10f, y - .22f, hi.z + o - .10f}, 8);
+        }
+        if (fine && f && f < nF && r.chance(.6f)) {
+          const float z = r.chance(.5f) ? lo.z - o + .4f : hi.z + o - .4f;
+          foliage(m, {r.r(lo.x + 3, hi.x - 3), y + .5f, z}, {3.0f, .35f, .3f}, 26, r, .30f, .3f);
+        }
+      }
+    float top = H;
+    if (st == 5) {  // the shaft: three lengths, each a little narrower, light running up the corners
+      const float in = 3.2f;
+      vec3 a = lo + vec3{in, 0, in}, b = hi - vec3{in, 0, in};
+      float y = lo.y + G + 2 * F;
+      const int parts = 3, each = std::max(4, (nF - 2) / parts);
+      for (int p = 0; p < parts; p++) {
+        const float y1 = y + each * F;
+        for (const Sides &s : around({a.x, 0, a.z}, {b.x, 0, b.z})) {
+          m.X = wallAt(s.o, s.r);
+          curtain(m, 0, s.w, y, y1, 0, s.w);
+          m.st = p & 1 ? S(0xf0eee8, M_METAL, .4f, 0, .4f) : bronze();
+          const int n = std::max(2, (int)roundf(s.w / (4.8f * step)));
+          for (int i = 1; i < n; i++) m.bbox({s.w * i / n - .08f, y, 0}, {s.w * i / n + .08f, y1, .45f}, 16 | 12);
+          m.st = led(accent, .75f);
+          m.bbox({-.12f, y, -.12f}, {.12f, y1, .12f}, 12);
+        }
+        m.X = mat4();
+        m.st = S(0xf0eee8, M_STONE, .6f, 0, 1);
+        m.bbox({a.x - .3f, y1 - .1f, a.z - .3f}, {b.x + .3f, y1 + .8f, b.z + .3f});
+        y = y1 + .1f;
+        a += vec3{1.4f, 0, 1.4f}, b += vec3{-1.4f, 0, -1.4f};
+      }
+      m.st = led(accent, .9f);
+      m.bbox({a.x + 1, y + .7f, a.z + 1}, {b.x - 1, y + 3.2f, b.z - 1});
+      m.st = bronze();
+      m.bbox({a.x + .6f, y + 3.2f, a.z + .6f}, {b.x - .6f, y + 3.8f, b.z - .6f});
+      top = lo.y + G + 2 * F;
+      if (fine) solidBox({lo.x + in, top, lo.z + in}, {hi.x - in, y + 3.8f, hi.z - in}, SF_CONCRETE);
+    } else {
+      m.st = S(rgb(stone) * .92f, M_ROOF, .9f);
+      m.quad({lo.x, H, hi.z}, {hi.x, H, hi.z}, {hi.x, H, lo.z}, {lo.x, H, lo.z});
+      m.st = S(stone, M_STONE, .8f, 0, .9f);
+      for (int e = 0; e < 4; e++) {
+        const vec3 a = e == 0 ? vec3{lo.x, H, lo.z} : e == 1 ? vec3{lo.x, H, hi.z - .35f} : e == 2 ? vec3{lo.x, H, lo.z} : vec3{hi.x - .35f, H, lo.z},
+                   b = e == 0 ? vec3{hi.x, H, lo.z + .35f} : e == 1 ? vec3{hi.x, H, hi.z} : e == 2 ? vec3{lo.x + .35f, H, hi.z} : vec3{hi.x, H, hi.z};
+        m.bbox(a, b + vec3{0, .95f, 0}, 4);
+      }
+      for (int i = r.i(3) + 2; i > 0; i--) {  // plant on the roof
+        const float x = r.r(lo.x + 3, hi.x - 3), z = r.r(lo.z + 3, hi.z - 3), w = r.r(.8f, 1.8f);
+        m.st = S(0xc4c8ca, M_CORRUGATE, .6f, 0, .4f);
+        m.bbox({x - w, H, z - w * .7f}, {x + w, H + r.r(1.1f, 2.4f), z + w * .7f}, 4);
+      }
+      if (fine && nF <= 3 && r.chance(.6f)) {  // a roof lounge: lights on strings over the tables
+        const float cx = (lo.x + hi.x) * .5f, cz = (lo.z + hi.z) * .5f;
+        for (float s : {-1.f, 1.f}) stringLights({lo.x + 1, H + 3.6f, cz + s * 3.5f}, {hi.x - 1, H + 3.6f, cz - s * 3.5f}, .8f);
+        m.st = S(col, M_CLOTH, .9f);
+        m.bbox({cx - 4, H + 2.9f, cz - 3}, {cx + 4, H + 3.0f, cz + 3});
+        m.st = bronze();
+        for (float a : {-3.9f, 3.9f})
+          for (float b : {-2.9f, 2.9f}) m.bbox({cx + a - .06f, H, cz + b - .06f}, {cx + a + .06f, H + 2.9f, cz + b + .06f}, 12);
+      }
+    }
+    if (fine) {
+      solidBox({lo.x, 0, lo.z}, {hi.x, top, hi.z}, SF_CONCRETE);
+      for (const Sides &s : around(lo, hi))
+        if (wide & shops & s.bit) {
+          const vec3 c = s.o + s.r * (s.w * .5f) + cross(s.r, vec3{0, 1, 0}) * 3.2f;
+          lights.push_back({{c.x, lo.y + 3.2f, c.z}, rgb(accent), 22.f, 1.5f});
+        }
+    }
+  }
+  static float h1i(int n) {
+    uint32_t q = (uint32_t)n * 374761393u;
+    q = (q ^ (q >> 13)) * 1274126177u;
+    return ((q ^ (q >> 16)) & 0xffff) / 65535.f;
+  }
+  void sail(vec3 c, float r, unsigned col, float turn, bool fine) {  // a shade of stretched cloth on four leaning bronze masts
+    MB m = mb();
+    vec3 p[4];
+    for (int i = 0; i < 4; i++) {
+      const float a = turn + TAU * i / 4;
+      p[i] = c + vec3{cosf(a) * r, i & 1 ? 3.1f : 4.7f, sinf(a) * r};
+      m.st = bronze();
+      m.cyl(c + vec3{cosf(a) * (r + .5f), 0, sinf(a) * (r + .5f)}, p[i] + vec3{0, .1f, 0}, .09f, .06f, fine ? 7 : 4);
+    }
+    const int N = fine ? 6 : 2;
+    m.st = S(col, M_CLOTH, .85f);
+    auto at = [&](float u, float v) { return lerp(lerp(p[0], p[1], u), lerp(p[3], p[2], u), v) - vec3{0, .5f * sinf(u * PI) * sinf(v * PI), 0}; };
+    for (int i = 0; i < N; i++)
+      for (int j = 0; j < N; j++) {
+        const float a = (float)i / N, b = (i + 1.f) / N, d = (float)j / N, e = (j + 1.f) / N;
+        m.quad(at(a, d), at(b, d), at(b, e), at(a, e));
+        m.quad(at(a, e), at(b, e), at(b, d), at(a, d));
+      }
+  }
+  void bed(vec3 lo, vec3 hi, Rng &r, bool fine) {  // planting in a pale kerb with light under its lip
+    MB m = mb();
+    m.st = S(0xeceae4, M_STONE, .6f, 0, 1);
+    m.bbox(lo, hi, 4);
+    m.st = led(0xffc878, .5f);
+    m.bbox({lo.x - .03f, lo.y + .04f, lo.z - .03f}, {hi.x + .03f, lo.y + .10f, hi.z + .03f}, 12);
+    if (fine) {
+      const vec3 c = (lo + hi) * .5f, h = (hi - lo) * .5f;
+      foliage(m, {c.x, hi.y + .2f, c.z}, {h.x * .95f, .4f, h.z * .95f}, (int)clampf(h.x * h.z * 14, 14, 70), r, .34f, .45f);
+      solidBox(lo, hi, SF_CONCRETE);
+    } else {
+      m.st = S(0x5a7a34, M_LEAF, .9f);
+      m.bbox({lo.x + .1f, hi.y, lo.z + .1f}, {hi.x - .1f, hi.y + .4f, hi.z - .1f}, 4);
+    }
+  }
+  void pool(vec3 lo, vec3 hi, bool fine) {
+    MB m = mb();
+    m.st = S(0xeceae4, M_STONE, .5f, 0, 1);
+    m.bbox({lo.x - .4f, lo.y, lo.z - .4f}, {hi.x + .4f, lo.y + .32f, hi.z + .4f}, 4);
+    m.st = S(0x1c90a0, M_RIVER, .06f, 0, .3f);
+    m.quad({lo.x, lo.y + .36f, hi.z}, {hi.x, lo.y + .36f, hi.z}, {hi.x, lo.y + .36f, lo.z}, {lo.x, lo.y + .36f, lo.z});
+    m.st = led(0x58e4e8, .6f);
+    m.bbox({lo.x - .44f, lo.y + .22f, lo.z - .44f}, {hi.x + .44f, lo.y + .28f, hi.z + .44f}, 12);
+    if (fine) solidBox({lo.x - .4f, 0, lo.z - .4f}, {hi.x + .4f, lo.y + .32f, hi.z + .4f}, SF_CONCRETE);
+  }
+  void riyadhBlock(const RBlock &b, bool fine) {
+    Rng r(b.id * 131 + 977);
+    const Poly pad = riyadhPad(b);
+    const bool shore = b.kind == RBlock::SHORE;
+    padPoly(pad, CURB, S(shore ? 0xdedbd2 : 0xcfccc6, M_PAVER, .8f), S(0xb8b6b0, M_STONE, .8f, 0, .9f), CURB);
+    if (fine) solidPoly(pad, -.4f, CURB, SF_CONCRETE);
+    const float cx = (b.x0 + b.x1) * .5f, cz = (b.z0 + b.z1) * .5f;
+    const unsigned cloth[] = {0xf4efe4, 0xe8643c, 0x18989a, 0xf0a828, 0xb03c78};
+    // along the kerb: palms in planted beds, lamps on the wide roads
+    auto kerbside = [&](vec3 a, vec3 c, vec3 in, bool wide) {
+      const float L = len(c - a), pitch = wide ? 15.f : 24.f;
+      const vec3 d = (c - a) / L;
+      const int n = (int)((L - 6) / pitch);
+      for (int i = 0; i < n; i++) {
+        const vec3 p = a + d * ((L - (n - 1) * pitch) * .5f + i * pitch) + in * 1.25f;
+        if (wide && i % 3 == 1) {
+          saudiLamp(p.x, CURB, p.z, atan2f(in.z, in.x), fine);
+          continue;
+        }
+        if (wide) bed({p.x - .3f - fabsf(d.x) * 1.7f, CURB, p.z - .3f - fabsf(d.z) * 1.7f}, {p.x + .3f + fabsf(d.x) * 1.7f, CURB + .42f, p.z + .3f + fabsf(d.z) * 1.7f}, r, fine);
+        datePalm(p.x, CURB, p.z, r.r(7.5f, 10.5f), fine);
+      }
+    };
+    const float w0 = b.main & 1 ? 8.5f : 5.4f, w1 = b.main & 2 ? 8.5f : 5.4f, w2 = b.main & 4 ? 8.5f : 5.4f, w3 = b.main & 8 ? 8.5f : 5.4f;
+    if (!shore && b.kind != RBlock::TOWER) {
+      kerbside({b.x0, 0, b.z0 + b.cut[0]}, {b.x0, 0, b.z1 - b.cut[3]}, {1, 0, 0}, b.main & 1);
+      kerbside({b.x1, 0, b.z0 + b.cut[1]}, {b.x1, 0, b.z1 - b.cut[2]}, {-1, 0, 0}, b.main & 2);
+      kerbside({b.x0 + b.cut[0], 0, b.z0}, {b.x1 - b.cut[1], 0, b.z0}, {0, 0, 1}, b.main & 4);
+      kerbside({b.x0 + b.cut[3], 0, b.z1}, {b.x1 - b.cut[2], 0, b.z1}, {0, 0, -1}, b.main & 8);
+    }
+    MB m = mb();
+    if (b.kind == RBlock::GARDEN) {
+      const vec3 lo{b.x0 + 8, CURB, b.z0 + 8}, hi{b.x1 - 8, CURB, b.z1 - 8};
+      m.st = S(0x5a9038, M_GRASS, .92f);
+      for (int i = 0; i < 4; i++) {
+        const float a = i & 1 ? cx + 6 : lo.x, c = i & 1 ? hi.x : cx - 6, d = i & 2 ? cz + 5 : lo.z, e = i & 2 ? hi.z : cz - 5;
+        m.bbox({a, CURB, d}, {c, CURB + .12f, e}, 4);
+      }
+      pool({cx - 2.2f, CURB, lo.z + 4}, {cx + 2.2f, CURB, cz - 9}, fine);
+      pool({cx - 2.2f, CURB, cz + 9}, {cx + 2.2f, CURB, hi.z - 4}, fine);
+      for (int i = 0; i < 4; i++) sail({cx + (i & 1 ? 19.f : -19.f), CURB, cz + (i & 2 ? 14.f : -14.f)}, 5.5f, cloth[(b.id + i) % 5], .4f + i, fine);
+      for (int i = 0; i < 12; i++) datePalm(r.chance(.5f) ? r.r(lo.x + 2, cx - 9) : r.r(cx + 9, hi.x - 2), CURB, i & 1 ? r.r(lo.z + 2, cz - 8) : r.r(cz + 8, hi.z - 2), r.r(7, 12), fine);
+      if (fine)
+        for (float s : {-1.f, 1.f}) {
+          bench(cx + s * 4.6f, cz - 14, PI / 2);
+          bench(cx + s * 4.6f, cz + 14, PI / 2);
+        }
+      return;
+    }
+    if (shore) {
+      const bool ns = b.x1 - b.x0 > b.z1 - b.z0;
+      const float L = ns ? b.x1 - b.x0 : b.z1 - b.z0;
+      auto at = [&](float along, float across) {  // across: 0 at the road, 1 at the water
+        if (ns) return vec3{b.x0 + along, CURB, b.main & 8 ? lerp(b.z1, b.z0, across) : lerp(b.z0, b.z1, across)};
+        return vec3{lerp(b.x0, b.x1, across), CURB, b.z0 + along};
+      };
+      m.st = S(0x68983c, M_GRASS, .92f);
+      for (int i = 0; i < 4; i++) {
+        vec3 a = at(L * (i + .10f) / 4, .16f), c = at(L * (i + .90f) / 4, .44f);
+        m.bbox({std::min(a.x, c.x), CURB, std::min(a.z, c.z)}, {std::max(a.x, c.x), CURB + .12f, std::max(a.z, c.z)}, 4);
+        for (int k = 0; k < 4; k++) {
+          vec3 p = at(L * (i + .2f + k * .2f) / 4, k & 1 ? .21f : .39f);
+          datePalm(p.x, CURB, p.z, r.r(8, 13), fine);
+        }
+        vec3 s = at(L * (i + .5f) / 4, .70f);
+        if (i & 1)
+          sail(s, 5.8f, cloth[(b.id + i) % 5], r.f() * 6, fine);
+        else {  // a kiosk
+          riyadhHouse({s.x - 5, CURB, s.z - 4}, {s.x + 5, CURB, s.z + 4}, 1, 0, 15, 0, b.id * 53 + i, fine);
+        }
+        if (fine) {
+          vec3 q = at(L * (i + .95f) / 4, .52f);
+          bench(q.x, q.z, ns ? 0 : PI / 2);
+        }
+      }
+      return;
+    }
+    // houses: two rows of them, back to back when the block is deep enough
+    const float ax = b.x0 + w0, bx = b.x1 - w1, az = b.z0 + w2, bz = b.z1 - w3;
+    const int nx = std::max(1, (int)roundf((bx - ax) / 36)), nz = bz - az > 58 ? 2 : 1;
+    int sty = r.i(5);
+    for (int j = 0; j < nz; j++)
+      for (int i = 0; i < nx; i++) {
+        const bool nw = !i && !j, ne = i == nx - 1 && !j, se = i == nx - 1 && j == nz - 1, sw = !i && j == nz - 1;
+        const float gap = 1.6f;
+        vec3 lo{lerp(ax, bx, (float)i / nx) + (i ? gap : 0), CURB, lerp(az, bz, (float)j / nz) + (j ? gap : 0)},
+            hi{lerp(ax, bx, (i + 1.f) / nx) - (i < nx - 1 ? gap : 0), CURB, lerp(az, bz, (j + 1.f) / nz) - (j < nz - 1 ? gap : 0)};
+        const int out = (i ? 0 : 1) | (i < nx - 1 ? 0 : 2) | (j ? 0 : 4) | (j < nz - 1 ? 0 : 8);
+        const float cut = std::max({nw ? b.cut[0] : 0.f, ne ? b.cut[1] : 0.f, se ? b.cut[2] : 0.f, sw ? b.cut[3] : 0.f});
+        sty = (sty + 1 + r.i(3)) % 5;
+        if (cut > 4) {  // the corner on a roundabout: a small square with a sail and cafe tables, the building stands back
+          const vec3 c{nw || sw ? lo.x + 9 : hi.x - 9, CURB, nw || ne ? lo.z + 9 : hi.z - 9};
+          (nw || sw ? lo.x : hi.x) += (nw || sw ? 1.f : -1.f) * std::min(17.f, (hi.x - lo.x) * .45f);
+          sail(c + vec3{nw || sw ? 3.f : -3.f, 0, nw || ne ? 3.f : -3.f}, 5.4f, cloth[(b.id + 1) % 5], .2f, fine);
+          if (fine) {
+            MB q = mb();
+            q.X = mAt(c + vec3{nw || sw ? 3.f : -3.f, 0, (nw || ne ? 3.f : -3.f) - 3.2f}, 0);
+            terrace(q, -4, 4, r);
+          }
+        }
+        const float w = hi.x - lo.x, d = hi.z - lo.z;
+        const bool tall = b.main && r.chance(.13f) && w > 22 && d > 22 && cut <= 4;
+        int nF = tall ? 17 + r.i(14) : b.main ? 3 + r.i(6) : 2 + r.i(4);
+        if (!tall && r.chance(.20f)) nF = 1;
+        riyadhHouse(lo, hi, tall ? 5 : sty, nF, out, out & b.main, b.id * 97 + i * 7 + j * 3 + 11, fine);
+      }
+  }
+  // The tower with a bridge in the sky: a glass blade with rounded ends, cut through near the top, lights along the edge of the cut.
+  void skyBridge(vec3 c, bool fine) {
+    MB m = mb();
+    const int N = fine ? 28 : 14, R_ = fine ? 32 : 16;
+    const float H = 218, A0 = 38, B0 = 15, cut0 = 138, cut1 = 196;
+    auto half = [&](float y) { return vec2{lerp(A0, A0 * .60f, y / H), lerp(B0, B0 * .66f, y / H)}; };       // half length (z), half depth (x)
+    auto open = [&](float y) { return y < cut0 || y > cut1 ? 0.f : .74f * half(y).x * sqrtf((y - cut0) / (cut1 - cut0)); };  // an upturned arch
+    auto edge = [&](float y, float t) {
+      const vec2 h = half(y);
+      const float s = sinf(t), k = cosf(t);
+      return vec3{c.x + h.y * (k < 0 ? -1.f : 1.f) * powf(fabsf(k), .72f), c.y + y, c.z + h.x * s};
+    };
+    for (int j = 0; j < R_; j++) {
+      const float y0 = 22 + (H - 22) * j / R_, y1 = 22 + (H - 22) * (j + 1) / R_, ym = (y0 + y1) * .5f, o = open(ym);
+      if (ym > cut0 && ym < cut1) {  // two horns: the outline cut off at the arch, and the arch's own wall
+        const float o0 = std::max(.01f, open(y0)), o1 = open(y1);
+        for (float s : {-1.f, 1.f}) {
+          const float t0 = asinf(std::min(.995f, o0 / half(y0).x)), t1 = asinf(std::min(.995f, o1 / half(y1).x));
+          const int n = N / 4;
+          for (int f = 0; f < 2; f++)
+            for (int i = 0; i < n; i++) {
+              auto p = [&](float y, float t, int q) {
+                const float a = s * lerp(t, PI / 2, (float)q / n);
+                return edge(y, f ? PI - a : a);
+              };
+              vec3 a = p(y0, t0, i), b = p(y0, t0, i + 1), d = p(y1, t1, i + 1), e = p(y1, t1, i);
+              const float u0 = i * 3.2f + 64 * (3 + f), u1 = u0 + 3.2f;
+              m.st = S(0x9ab4c4, M_CURTAIN, .1f, 0, 5 / 8.f);
+              if ((s > 0) == (f == 0))
+                m.quadUV(b, a, e, d, {u1, y0, u0, y1});
+              else
+                m.quadUV(a, b, d, e, {u0, y0, u1, y1});
+            }
+          vec3 a = edge(y0, s * t0), b = edge(y0, PI - s * t0), d = edge(y1, PI - s * t1), e = edge(y1, s * t1);
+          m.st = S(0xe8ecee, M_METAL, .3f, 0, .5f);
+          m.quad(a, b, d, e);
+          m.quad(b, a, e, d);
+          m.st = led(0x9c8cff, 1);
+          for (int f = 0; f < 2; f++) strut(m, f ? b : a, f ? d : e, .7f, .7f);
+        }
+        continue;
+      }
+      (void)o;
+      for (int i = 0; i < N; i++) {
+        const float t0 = TAU * i / N, t1 = TAU * (i + 1) / N;
+        const vec3 a = edge(y0, t0), b = edge(y0, t1), d = edge(y1, t1), e = edge(y1, t0);
+        m.st = S(0x9ab4c4, M_CURTAIN, .1f, 0, 5 / 8.f);
+        m.quadUV(b, a, e, d, {64 * 5 + i * 3.2f + 3.2f, y0, 64 * 5 + i * 3.2f, y1});
+      }
+    }
+    const vec2 tp = half(H);
+    m.st = S(0xe8ecee, M_METAL, .3f, 0, .5f);
+    m.bbox({c.x - tp.y * .8f, c.y + H, c.z - tp.x * .9f}, {c.x + tp.y * .8f, c.y + H + 1, c.z + tp.x * .9f});
+    m.st = led(0xffe0a8, 1);
+    for (float s : {-1.f, 1.f}) m.bbox({c.x + s * tp.y * .9f - .3f, c.y + H - 1.5f, c.z - tp.x * .7f}, {c.x + s * tp.y * .9f + .3f, c.y + H - .6f, c.z + tp.x * .7f});
+    // the hall it stands on
+    for (const Sides &s : around({c.x - 34, c.y, c.z - 54}, {c.x + 34, c.y, c.z + 54})) {
+      m.X = wallAt(s.o, s.r);
+      Rng r(s.bit * 9 + 5);
+      suq(m, s.w, 6.2f, r, 0xeceae4, 0x9c8cff, fine, true);
+      m.st = S(0x9ab4c4, M_CURTAIN, .1f, 0, 5 / 8.f);
+      m.quadUV({0, 6.2f, 0}, {s.w, 6.2f, 0}, {s.w, 21.8f, 0}, {0, 21.8f, 0}, {640, 0, 640 + s.w, 15.6f});
+      m.st = bronze();
+      const int n = (int)(s.w / (fine ? 2.8f : 5.6f));
+      for (int i = 0; i <= n; i++) m.bbox({s.w * i / n - .08f, 6.2f, 0}, {s.w * i / n + .08f, 22.4f, .8f}, 16);
+    }
+    m.X = mat4();
+    m.st = S(0xeceae4, M_STONE, .6f, 0, 1);
+    m.bbox({c.x - 35, c.y + 21.8f, c.z - 55}, {c.x + 35, c.y + 22.4f, c.z + 55});
+    board({c.x + 35.2f, c.y + 12.f, c.z + 14}, {0, 0, -28}, {0, 6.4f, 0}, tTahlia[7], .3f);
+    if (fine) {
+      solidBox({c.x - 34, 0, c.z - 54}, {c.x + 34, c.y + 22.4f, c.z + 54}, SF_CONCRETE);
+      solidBox({c.x - 12, 22, c.z - 33}, {c.x + 12, cut0, c.z + 33}, SF_CONCRETE);
+      solidBox({c.x - 10, cut1, c.z - 24}, {c.x + 10, H, c.z + 24}, SF_CONCRETE);
+      for (float s : {-1.f, 1.f}) solidBox({c.x - 11, cut0, c.z + s * 24 - 5}, {c.x + 11, cut1, c.z + s * 24 + 5}, SF_CONCRETE);
+      lights.push_back({{c.x + 14, 168, c.z}, rgb(0x9c8cff), 90.f, 2.2f});
+    }
+  }
+  // The middle of a roundabout: water in rings, flowers, palms, and a crown of bronze ribs with light running up them.
+  void riyadhRing(vec2 q, int which, bool fine) {
+    MB m = mb();
+    const int N = fine ? 40 : 18;
+    const vec3 c{q.x, 0, q.y};
+    m.st = S(0xeceae4, M_STONE, .6f, 0, 1);
+    m.cyl(c, c + vec3{0, .55f, 0}, 15.2f, 14.9f, N);
+    m.st = led(which == 1 ? 0xffc878 : which ? 0xff8cc8 : 0x58e4e8, .7f);
+    m.cyl(c + vec3{0, .32f, 0}, c + vec3{0, .42f, 0}, 15.22f, 15.18f, N, false);
+    m.st = S(0x5a9038, M_GRASS, .92f);
+    m.cyl(c + vec3{0, .5f, 0}, c + vec3{0, .72f, 0}, 14.2f, 14.1f, N);
+    m.st = S(0xeceae4, M_STONE, .5f, 0, 1);
+    m.cyl(c + vec3{0, .6f, 0}, c + vec3{0, 1.05f, 0}, 9.0f, 8.9f, N);
+    m.st = S(0x1c90a0, M_RIVER, .06f, 0, .3f);
+    m.cyl(c + vec3{0, .9f, 0}, c + vec3{0, 1.09f, 0}, 8.4f, 8.4f, N);
+    if (fine) {
+      Rng r(which + 71);
+      const unsigned f[] = {0xd43c74, 0xf0a828, 0xb04cc8};
+      for (int i = 0; i < 150; i++) {
+        const float a = TAU * i / 150, R1 = 12.9f + r.r(-.6f, .6f);
+        m.st = S(rgb(i % 3 ? f[which] : 0x4c7c2c) * r.r(.8f, 1.2f), M_LEAF);
+        const vec3 p = c + vec3{cosf(a) * R1, .72f, sinf(a) * R1}, u{-sinf(a) * .32f, 0, cosf(a) * .32f};
+        m.quadUV(p - u, p + u, p + u + vec3{0, .55f, 0}, p - u + vec3{0, .55f, 0}, {0, 0, 1, 1});
+        m.quadUV(p + u, p - u, p - u + vec3{0, .55f, 0}, p + u + vec3{0, .55f, 0}, {0, 0, 1, 1});
+      }
+    }
+    const int K = 9, L = fine ? 9 : 4;
+    for (int k = 0; k < K; k++) {
+      auto at = [&](float t) {
+        const float a = TAU * k / K + t * (which == 1 ? 1.5f : which ? -.9f : .5f), R1 = lerp(3.6f, 1.0f, t) + 3.4f * sinf(t * PI * .86f);
+        return c + vec3{cosf(a) * R1, 1.0f + t * (15.5f + 2.5f * (k % 3)), sinf(a) * R1};
+      };
+      for (int i = 0; i < L; i++) {
+        const vec3 a = at((float)i / L), b = at((i + 1.f) / L), o = norm(vec3{a.x - c.x, 0, a.z - c.z});
+        m.st = bronze();
+        strut(m, a, b, .46f * (1 - .5f * i / L), .46f * (1 - .5f * i / L));
+        m.st = led(which == 1 ? 0xffc878 : which ? 0xff8cc8 : 0x58e4e8, .95f);
+        strut(m, a - o * .28f, b - o * .28f, .12f, .12f);
+      }
+    }
+    for (int k = 0; k < 8; k++) {
+      const float a = TAU * k / 8 + .2f;
+      datePalm(c.x + cosf(a) * 11.2f, .7f, c.z + sinf(a) * 11.2f, 8.5f + (k * 5 % 3), fine);
+    }
+    if (fine) {
+      solid(SOL_CYL, c, {15.0f, 0, 15.0f}, 0, 0, .72f, .72f, SF_CONCRETE);
+      solid(SOL_CYL, c, {4.6f, 0, 4.6f}, 0, .6f, 12.f, 12.f, SF_METAL);
+      lights.push_back({{c.x, 7, c.z}, rgb(which == 1 ? 0xffc878 : which ? 0xff8cc8 : 0x58e4e8), 46.f, 2.0f});
+    }
+  }
+  // ---- Al-Tahlia / Riyadh Saudi Drift District (6 x 10 streaming tiles) ----
   void tahlia(int ix, int iz, bool fine) {
     const float TW = (TAHLIA_X1 - TAHLIA_X0) / 6.f, TD = (TAHLIA_Z1 - TAHLIA_Z0) / 10.f;
     const float x0 = TAHLIA_X0 + ix * TW, x1 = x0 + TW, z0 = TAHLIA_Z0 + iz * TD, z1 = z0 + TD;
@@ -28864,7 +29618,7 @@ struct Kit {
     m.quad({x0, 0, z1}, {x1, 0, z1}, {x1, 0, z0}, {x0, 0, z0});
     // Sandstone coastal seawall around the island perimeter
     auto wall = [&](vec3 a, vec3 b) {
-      m.st = S(0xdcc7a0, M_STONE, .86f, 0, .7f);
+      m.st = S(0xd2d0ca, M_STONE, .86f, 0, .7f);
       m.quad({a.x, RIVERBED, a.z}, {b.x, RIVERBED, b.z}, {b.x, CURB, b.z}, {a.x, CURB, a.z});
     };
     if (ix == 0) {
@@ -28873,26 +29627,26 @@ struct Kit {
         float za = lerp(z0, z1, s / 10.f), zb = lerp(z0, z1, (s + 1) / 10.f), zm = (za + zb) * .5f;
         if (fabsf(zm - CAUSE_Z0) < CAUSE_HW + 1 || fabsf(zm - CAUSE_Z1) < CAUSE_HW + 1) continue;
         wall({TAHLIA_X0, 0, zb}, {TAHLIA_X0, 0, za});
-        m.st = S(0xdcc7a0, M_STONE, .85f, 0, .8f);
+        m.st = S(0xe2e0da, M_STONE, .8f, 0, .9f);
         m.bbox({TAHLIA_X0, 0, za}, {TAHLIA_X0 + 1.1f, .9f, zb});
         if (fine) solidBox({TAHLIA_X0 - .1f, 0, za}, {TAHLIA_X0 + 1.1f, .95f, zb}, SF_CONCRETE, true);
       }
     }
     if (ix == 5) {
       wall({TAHLIA_X1, 0, z0}, {TAHLIA_X1, 0, z1});
-      m.st = S(0xdcc7a0, M_STONE, .85f, 0, .8f);
+      m.st = S(0xe2e0da, M_STONE, .8f, 0, .9f);
       m.bbox({TAHLIA_X1 - 1.1f, 0, z0}, {TAHLIA_X1, .9f, z1});
       if (fine) solidBox({TAHLIA_X1 - 1.1f, 0, z0}, {TAHLIA_X1 + .1f, .95f, z1}, SF_CONCRETE, true);
     }
     if (iz == 0) {
       wall({x0, 0, TAHLIA_Z0}, {x1, 0, TAHLIA_Z0});
-      m.st = S(0xdcc7a0, M_STONE, .85f, 0, .8f);
+      m.st = S(0xe2e0da, M_STONE, .8f, 0, .9f);
       m.bbox({x0, 0, TAHLIA_Z0}, {x1, .9f, TAHLIA_Z0 + 1.1f});
       if (fine) solidBox({x0, 0, TAHLIA_Z0 - .1f}, {x1, .95f, TAHLIA_Z0 + 1.1f}, SF_CONCRETE, true);
     }
     if (iz == 9) {
       wall({x1, 0, TAHLIA_Z1}, {x0, 0, TAHLIA_Z1});
-      m.st = S(0xdcc7a0, M_STONE, .85f, 0, .8f);
+      m.st = S(0xe2e0da, M_STONE, .8f, 0, .9f);
       m.bbox({x0, 0, TAHLIA_Z1 - 1.1f}, {x1, .9f, TAHLIA_Z1});
       if (fine) solidBox({x0, 0, TAHLIA_Z1 - 1.1f}, {x1, .95f, TAHLIA_Z1 + .1f}, SF_CONCRETE, true);
     }
@@ -28910,10 +29664,6 @@ struct Kit {
             line(2560.f + s * 14.4f, z, 2560.f + s * 14.4f, z + 6.5f, .12f, 0xf2eee4);
             line(2560.f + s * 21.4f, z, 2560.f + s * 21.4f, z + 15.8f, .16f, 0xf2eee4);
           }
-          if (((int)roundf(z) & 32) == 0 && fabsf(z - (-340.f)) > 26.f) {
-            saudiLamp(2535.f, CURB, z, 0, fine);
-            saudiLamp(2585.f, CURB, z, PI, fine);
-          }
         }
       }
       if (160.f >= z0 - 22 && 160.f <= z1 + 22) {
@@ -28925,10 +29675,6 @@ struct Kit {
           for (float s : {-1.f, 1.f}) {
             line(x, 160.f + s * 9.5f, x + 6.5f, 160.f + s * 9.5f, .12f, 0xf2eee4);
             line(x, 160.f + s * 19.3f, x + 15.8f, 160.f + s * 19.3f, .16f, 0xf2eee4);
-          }
-          if (((int)roundf(x) & 32) == 0 && fabsf(x - 2960.f) > 26.f) {
-            saudiLamp(x, CURB, 137.5f, PI / 2, fine);
-            saudiLamp(x, CURB, 182.5f, -PI / 2, fine);
           }
         }
       }
@@ -28958,73 +29704,18 @@ struct Kit {
         board({2534.8f, CURB + 3.4f, sz - 2.6f}, {0, 0, 5.2f}, {0, 1.6f, 0}, tTahlia[6], .08f);
       }
     }
-    // ---- 3 Grand Saudi Palm-Fountain Roundabouts ----
     for (int ri = 0; ri < 3; ri++) {
-      const float rz = ri == 0 ? CAUSE_Z0 : ri == 1 ? 160.f : CAUSE_Z1;
-      if (!has(2560.f, rz)) continue;
-      const int S_N = fine ? 28 : 14;
-      for (int i = 0; i < S_N; i++) {
-        float a0 = TAU * i / S_N, a1 = TAU * (i + 1) / S_N;
-        if (fine && (i & 1)) line(2560 + cosf(a0) * 34, rz + sinf(a0) * 34, 2560 + cosf(a1) * 34, rz + sinf(a1) * 34, .18f, 0xebb830);
-        if (fine) line(2560 + cosf(a0) * 51, rz + sinf(a0) * 51, 2560 + cosf(a1) * 51, rz + sinf(a1) * 51, .22f, 0xf2eee4);
-      }
-      m.st = S(0xe2cca4, M_STONE, .82f, 0, .9f);
-      m.cyl({2560, 0, rz}, {2560, .65f, rz}, 15.2f, 14.8f, S_N);
-      m.st = S(0x407234, M_GRASS, .92f);
-      m.cyl({2560, .65f, rz}, {2560, .92f, rz}, 13.6f, 13.4f, S_N);
-      m.st = S(0x289098, M_RIVER, .08f, 0, .4f);
-      m.cyl({2560, .92f, rz}, {2560, 1.35f, rz}, 7.6f, 7.6f, S_N);
-      m.st = S(0xefe4cc, M_STONE, .7f, 0, 1);
-      m.cyl({2560, 1.3f, rz}, {2560, 14.5f, rz}, 2.2f, .75f, 8);
-      m.st = S(0xf0be3e, M_GLOW, .25f, 1);
-      m.ball({2560, 16.0f, rz}, {1.6f, 2.2f, 1.6f}, 8, 6);
-      for (int k = 0; k < 6; k++) {
-        float a = TAU * k / 6 + .3f;
-        datePalm(2560 + cosf(a) * 10.6f, .9f, rz + sinf(a) * 10.6f, 10.5f, fine);
-      }
-      if (fine) {
-        solid(SOL_CYL, {2560, 0, rz}, {15.0f, 0, 15.0f}, 0, 0, .85f, .85f, SF_CONCRETE);
-        solid(SOL_CYL, {2560, 0, rz}, {2.4f, 0, 2.4f}, 0, .8f, 15.f, 15.f, SF_CONCRETE);
-        lights.push_back({{2560, 16.5f, rz}, {1.0f, .84f, .44f}, 54.f, 1.9f});
-      }
-    }
-    // ---- Landmark: 215m Al-Mamlaka (Kingdom-Style) Sky-Bridge Tower at (2395, -340) ----
-    if (has(2395.f, -340.f)) {
-      const float tx = 2395.f, tz = -340.f;
-      m.st = S(0xe8d7b6, M_STONE, .8f, 0, .9f);
-      m.bbox({tx - 58, 0, tz - 68}, {tx + 58, 12, tz + 68}, 4);
-      m.st = S(0x204a5c, M_CURTAIN, .12f, 0, .85f);
-      m.bbox({tx - 44, 12, tz - 52}, {tx + 44, 24, tz + 52}, 4);
-      const int ST = fine ? 10 : 5;
-      for (int i = 0; i < ST; i++) {
-        float y0 = lerp(24.f, 148.f, i / (float)ST), y1 = lerp(24.f, 148.f, (i + 1) / (float)ST);
-        float t = (i + .5f) / ST, w = lerp(34.f, 24.f, t), d = lerp(18.f, 14.f, t);
-        m.st = S(0x7ca2b4, M_CURTAIN, .16f, 0, 0);
-        m.bbox({tx - d, y0, tz - w}, {tx + d, y1, tz + w}, 4);
-        m.st = S(0xeee4ce, M_STONE, .72f, 0, .9f);
-        m.bbox({tx - d - .6f, y0, tz - w - .8f}, {tx + d + .6f, y1, tz - w + 2.4f}, 4);
-        m.bbox({tx - d - .6f, y0, tz + w - 2.4f}, {tx + d + .6f, y1, tz + w + .8f}, 4);
-      }
-      for (float s : {-1.f, 1.f}) {
-        for (int i = 0; i < 6; i++) {
-          float t = i / 6.f, y0 = 148 + i * 10.f, y1 = y0 + 10.2f;
-          float zIn = tz + s * lerp(7.f, 15.f, t), zOut = tz + s * lerp(24.f, 19.5f, t);
-          float za = std::min(zIn, zOut), zb = std::max(zIn, zOut);
-          m.st = S(0xeee4ce, M_STONE, .68f, 0, 1);
-          m.bbox({tx - 12.f, y0, za}, {tx + 12.f, y1, zb}, 4);
+      const vec2 q = RING[ri];
+      if (!has(q.x, q.y)) continue;
+      riyadhRing(q, ri, fine);
+      if (fine)
+        for (int i = 0; i < 48; i++) {
+          const float a0 = TAU * i / 48, a1 = TAU * (i + 1) / 48;
+          if (i & 1) line(q.x + cosf(a0) * 27.5f, q.y + sinf(a0) * 27.5f, q.x + cosf(a1) * 27.5f, q.y + sinf(a1) * 27.5f, .14f, 0xf2eee4);
+          line(q.x + cosf(a0) * 17.6f, q.y + sinf(a0) * 17.6f, q.x + cosf(a1) * 17.6f, q.y + sinf(a1) * 17.6f, .16f, 0xebb830);
         }
-      }
-      m.st = S(0xdca83c, M_METAL, .3f);
-      m.bbox({tx - 5.f, 204, tz - 21}, {tx + 5.f, 214, tz + 21});
-      m.st = S(0xffe6a0, M_GLOW, .2f, 1);
-      m.bbox({tx - 5.4f, 207, tz - 18}, {tx + 5.4f, 211, tz + 18});
-      board({tx + 58.4f, 5.f, tz - 16}, {0, 0, 32}, {0, 7.2f, 0}, tTahlia[7], .2f);
-      if (fine) {
-        solidBox({tx - 58, 0, tz - 68}, {tx + 58, 24, tz + 68}, SF_CONCRETE);
-        solidBox({tx - 20, 24, tz - 36}, {tx + 20, 214, tz + 36}, SF_CONCRETE);
-        lights.push_back({{tx, 212, tz}, {1.0f, .86f, .52f}, 90.f, 2.2f});
-      }
     }
+    if (has(2402.f, -338.f)) skyBridge({2402, CURB, -338}, fine);
     // ---- Landmark: Hajwala Drift & Stunt Arena (x = 2750..3180, z = -750..70) ----
     if (x1 > 2748 && x0 < 3182 && z1 > -752 && z0 < 72) {
       if (has(2756.f, -340.f)) {
@@ -29087,54 +29778,22 @@ struct Kit {
           }
         }
     }
-    // ---- Riyadh Sandstone Arcades, Villas & Palm Boulevards on non-road parcels ----
-    Rng r(ix * 131 + iz * 37 + 901);
-    const unsigned sand[] = {0xe8d9be, 0xdcc49c, 0xf0e4ce, 0xcfb286, 0xe4d2b2};
-    for (int px = 0; px < 3; px++)
-      for (int pz = 0; pz < 3; pz++) {
-        float ax = lerp(x0, x1, px / 3.f) + 6, bx = lerp(x0, x1, (px + 1) / 3.f) - 6;
-        float az = lerp(z0, z1, pz / 3.f) + 6, bz = lerp(z0, z1, (pz + 1) / 3.f) - 6;
-        float cx = (ax + bx) * .5f, cz = (az + bz) * .5f;
-        bool blocked = false;
-        for (float sx : {ax - 5, cx, bx + 5})
-          for (float sz : {az - 5, cz, bz + 5})
-            if (tahliaRoad(sx, sz) || sx < TAHLIA_X0 + 10 || sx > TAHLIA_X1 - 10 || sz < TAHLIA_Z0 + 10 || sz > TAHLIA_Z1 - 10 ||
-                (sx > 2315 && sx < 2475 && sz > -430 && sz < -250)) {
-              blocked = true;
-              break;
-            }
-        if (blocked) continue;
-        padPoly({{ax, az}, {bx, az}, {bx, bz}, {ax, bz}}, CURB, S(0xdfd0b4, M_SIDEWALK, .9f), S(0xc8b48e, M_STONE, .85f, 0, .9f), CURB);
-        if (fine) solidBox({ax, -.4f, az}, {bx, CURB, bz}, SF_CONCRETE);
-        if (r.chance(.22f)) {
-          m.st = S(0x427034, M_GRASS, .92f);
-          m.bbox({ax + 5, CURB, az + 5}, {bx - 5, CURB + .18f, bz - 5}, 4);
-          for (int k = 0; k < 4; k++) datePalm(r.r(ax + 8, bx - 8), CURB, r.r(az + 8, bz - 8), r.r(8.5f, 13.f), fine);
-          continue;
-        }
-        float mx = ax + 6, nx = bx - 6, mz = az + 6, nz = bz - 6;
-        float H = r.chance(.22f) ? r.r(34, 68) : r.r(12, 26);
-        unsigned col = sand[r.i(5)];
-        m.st = S(col, M_STONE, .82f, 0, .85f);
-        m.bbox({mx, CURB, mz}, {nx, CURB + H, nz}, 4);
-        m.st = S(0xf4ead4, M_STONE, .75f, 0, 1);
-        m.bbox({mx - .35f, CURB + H - .8f, mz - .35f}, {nx + .35f, CURB + H + 1.1f, nz + .35f}, 12);
-        m.st = S(0x22323a, M_CURTAIN, .16f, 0, 0);
-        for (float y = CURB + 6.5f; y < CURB + H - 2.5f; y += 4.6f)
-          m.bbox({mx - .12f, y, mz - .12f}, {nx + .12f, y + 2.4f, nz + .12f}, 12);
-        m.st = S(0x3a2e22, M_STONE, .78f, 0, .5f);
-        m.bbox({mx - .12f, CURB + .2f, mz - .12f}, {nx + .12f, CURB + 4.0f, nz + .12f}, 12);
-        m.st = S(0xebb848, M_GLOW, .3f, .28f);
-        m.bbox({mx - .18f, CURB + 3.85f, mz - .18f}, {nx + .18f, CURB + 4.30f, nz + .18f}, 12);
-        if (fine && r.chance(.55f)) {
-          int si = 3 + r.i(3);
-          board({mx - .35f, CURB + 4.4f, (mz + nz) * .5f - 5.5f}, {0, 0, 11}, {0, 2.6f, 0}, tTahlia[si], .12f);
-          board({nx + .35f, CURB + 4.4f, (mz + nz) * .5f + 5.5f}, {0, 0, -11}, {0, 2.6f, 0}, tTahlia[si], .12f);
-        }
-        datePalm(ax + 3.2f, CURB, az + 3.2f, r.r(8.5f, 12.f), fine);
-        datePalm(bx - 3.2f, CURB, bz - 3.2f, r.r(8.5f, 12.f), fine);
-        if (fine) solidBox({mx, 0, mz}, {nx, CURB + H, nz}, SF_CONCRETE);
+    for (const RBlock &b : riyadh())
+      if (has((b.x0 + b.x1) * .5f, (b.z0 + b.z1) * .5f)) riyadhBlock(b, fine);
+    if (fine) {  // what last night left on the road
+      Rng r(ix * 131 + iz * 37 + 901);
+      for (int i = 0; i < 9; i++) {
+        const bool up = r.chance(.6f);
+        const vec2 c = up ? vec2{2560 + r.r(-9, 9), r.r(z0, z1)} : vec2{r.r(x0, x1), 160 + r.r(-8, 8)};
+        if (!has(c.x, c.y)) continue;
+        const float R1 = r.r(4, 10), a = r.f() * TAU, sw = r.r(2, 7);
+        for (int k = 0; k < 16; k++)
+          for (float o : {0.f, 1.5f}) {
+            const float t0 = a + sw * k / 16, t1 = a + sw * (k + 1) / 16, q = R1 + o + k * .10f;
+            line(c.x + cosf(t0) * q, c.y + sinf(t0) * q, c.x + cosf(t1) * q, c.y + sinf(t1) * q, .13f, 0x1b1b1d);
+          }
       }
+    }
   }
   void tahliaNear(int ix, int iz) { tahlia(ix, iz, true); }
   void tahliaFar(int ix, int iz) { tahlia(ix, iz, false); }
@@ -30731,6 +31390,7 @@ static vec3 torso(float v, bool fem) {
   return {t[10][1], t[10][2], t[10][3]};
 }
 static int lodFor(float dist) { return dist < 12 ? 0 : dist < 34 ? 1 : 2; }  // which level of detail suits a person this far from the camera
+static bool gHeadless = false, gInside = false;  // gInside: the camera sits in the driver's head
 static void drawPerson(MB &m, const Skel &s, const Look &L, int lod) {       // lod 0 near, 1 middle, 2 far
   const vec3 *j = s.j;
   static Skin sk;
@@ -31188,6 +31848,7 @@ static void drawPerson(MB &m, const Skel &s, const Look &L, int lod) {       // 
     }
   }
 
+  if (gHeadless) return;  // he looks out of his own eyes
   // ---- neck and head
   vec3 fw = norm(j[J_LOOK] - hd), hu = norm(projPlane(norm(hd - j[J_NECK]), fw)), rt = cross(fw, hu), nx = norm(projPlane(sr, hu)), nz = cross(hu, nx);
   float nr = (L.fem ? .043f : .053f) * lerp(1.f, bk, .35f);
@@ -31994,6 +32655,49 @@ static Look randomLook(Rng &r) {
   for (vec3 *c : {&l.top, &l.top2, &l.pants, &l.hat, &l.bagC}) *c = worn(*c);
   return l;
 }
+// How Riyadh dresses: white thobes with a headcloth, abayas in black and in colour, and everybody else in what they like.
+static Look riyadhLook(Rng &r) {
+  Look l = citizenLook(r);
+  const float u = r.f();
+  if (u > .68f) return l;
+  const unsigned skin[] = {0xb58666, 0xa2714f, 0x8a5c3d, 0xaa7a56, 0xbd8f70};
+  l = Look();
+  l.skin = rgb(skin[r.i(5)]);
+  l.hair = rgb(0x17110e);
+  l.scale = r.r(.95f, 1.05f);
+  l.topT = 3;
+  l.longS = true;
+  l.shoeT = 1;
+  l.shoe = rgb(r.chance(.5f) ? 0x3a2416 : 0x17171a);
+  l.hold = r.chance(.45f) ? 1 + r.i(2) : 0;
+  l.baggy = 1.15f;
+  if (u < .44f) {
+    const unsigned thobe[] = {0xf4f2ec, 0xf4f2ec, 0xf4f2ec, 0xe4dccb, 0xb9c2c8, 0x7c7a78};
+    l.top = l.pants = rgb(thobe[r.i(6)]);
+    l.beard = 1 + r.i(3);
+    if (r.chance(.78f)) {
+      l.hatT = 5;
+      l.hat = rgb(r.chance(.55f) ? 0xc8746c : 0xf4f2ec);
+      l.wear |= WR_SCARF;
+      l.top2 = l.hat;
+    }
+    l.glasses = r.chance(.3f);
+  } else {
+    const unsigned abaya[] = {0x18181c, 0x18181c, 0x3a2c3c, 0x5a6a62, 0x8a6f5c, 0x2c3c54};
+    l.fem = true;
+    l.top = l.pants = rgb(abaya[r.i(6)]);
+    l.bulk = r.r(.92f, 1.03f);
+    l.scale = r.r(.91f, .98f);
+    if (r.chance(.6f)) {
+      l.hatT = 5;
+      l.hat = l.top * r.r(.9f, 1.5f);
+    } else
+      l.hairT = r.chance(.5f) ? 1 : 5;
+    l.bag = r.chance(.6f) ? 4 : 2;
+    l.bagC = rgb(r.chance(.5f) ? 0xb8743c : 0x7a1c3c);
+  }
+  return l;
+}
 static Look citizenLook(Rng &r) {
   auto pk = [&](std::initializer_list<unsigned> c) { return rgb(c.begin()[r.i((int)c.size())]); };
   Look l;
@@ -32429,6 +33133,7 @@ enum VehKind {
   VK_VAN,
   VK_TRUCK,
   VK_BUS,
+  VK_ITTIFAQ,
   VK_SPORTBIKE,
   VK_CHOPPER,
   VK_SCOOTER,
@@ -32436,6 +33141,7 @@ enum VehKind {
   VK_N
 };
 enum VehClass { VC_CAR, VC_MOTO, VC_BICYCLE };
+static float dashTop(int kind) { return kind == VK_SPORT ? .735f : 1.f; }  // of the cars that can be driven from behind the wheel
 struct VehSpec {
   const char *name;
   VehClass cls;
@@ -32547,6 +33253,27 @@ static const VehSpec VEH[VK_N] = {
      30000},
     {"City Bus", VC_CAR, {5.65f, 1.42f, 1.27f}, 1.68f,           .48f, .30f, 4.15f, -2.90f, 1.10f, 12500, 210, 27, .84f, .72f, .62f, 1.05f,
      0,          40,     {4.75f, 1.30f, -.62f}, {4.9f, 0, 2.0f}, 90000},
+    {"Ittifaq V6",
+     VC_CAR,
+     {2.46f, .64f, .925f},
+     .83f,
+     .335f,
+     .23f,
+     1.49f,
+     -1.31f,
+     .79f,
+     1560,
+     260,
+     68,
+     1.10f,
+     1.02f,
+     .62f,
+     .56f,
+     .15f,
+     5,
+     {.06f, .60f, -.37f},
+     {.22f, 0, -1.52f},
+     24000},
     {"Shuriken 900R",  VC_MOTO, {1.02f, .46f, .33f}, .62f, .31f, .16f, .70f, -.72f, 0, 285, 98, 78, 1.18f, 1.15f, .55f, .55f, 0, 2, {-.12f, .82f, 0},
      {-.1f, 0, -.75f}, 11000},
     {"Night Shift",   VC_MOTO, {1.22f, .50f, .42f}, .62f, .33f, .17f, .95f, -.72f, 0, 390, 62, 54, 1.02f, .90f, .50f, .48f, 0, 2, {-.30f, .70f, 0},
@@ -32598,7 +33325,7 @@ static vec3 latticeAt(const VehSpec &s, const vec3 *d, vec3 p) {  // displacemen
 // use this, so a bent axle looks and steers alike.
 static const float SUSP_REST = .42f;
 static float suspTravel(int kind) {
-  static const float t[VK_N] = {.25f, .23f, .20f, .13f, .20f, .29f, .27f, .20f, .27f, .29f, .30f, .13f, .13f, .11f, .06f};
+  static const float t[VK_N] = {.25f, .23f, .20f, .13f, .20f, .29f, .27f, .20f, .27f, .29f, .30f, .18f, .13f, .13f, .11f, .06f};
   return t[kind];
 }
 static vec3 wheelHub(int kind, int w, float susp, const vec3 *d) {
@@ -32682,6 +33409,10 @@ struct Vehicle {  // PARKED and RAIL cars turn into SIM ones when something hits
                          // pin: nodes something is pressing on this tick; blame: the kind of driver who last hurt it
   float boil = 0,
         stuck = 0;  // boil: seconds of steam left in a burst radiator, below 0 once it is empty; stuck: seconds a horn goes on by itself after a crash
+  // The player's slides: swing: 0 grip .. 1 the tail is out and follows the steering from side to side; twirl: which way he is spinning on locked wheels, and how
+  // sure it is; flickT: seconds since the wheel was last thrown to flickS; brakeT: seconds of hard braking with the wheel turned.
+  float swing = 0, twirl = 0, flickT = 9, brakeT = 0;
+  int8_t flickS = 0;
   const VehSpec &s() const { return VEH[kind]; }
   vec3 dir(vec3 a) const { return qrot(q, a); }
   vec3 at(vec3 a) const { return p + qrot(q, a); }
@@ -33871,7 +34602,7 @@ struct CarBuild {
     k.grid(lin(-zw, zw, 8), {3, 4, 5, 6, 7, 8}, dash);
     k.m.st = top;
     k.m.roundBox({h.x + .19f, yd + .005f, st.z}, {.10f, .055f, .20f}, .035f);
-    flag(k.m, mTrans({h.x + .098f, yd + .002f, st.z}) * mQuat(qbasis({0, 0, 1}, norm(vec3{.25f, 1, 0}))), .30f, .085f, CarSigns::dials, .05f);
+    flag(k.m, mTrans({h.x + .098f, yd + .002f, st.z}) * mQuat(qbasis({0, 0, 1}, norm(vec3{.25f, 1, 0}))), .30f, .085f, CarSigns::dials, .22f);
     float zr = st.z < -.1f ? 0.f : -.2f;
     flag(k.m, mTrans(dash(zr, 3.6f) - vec3{.012f, .055f, 0}) * mQuat(qbasis({0, 0, 1}, norm(vec3{-.1f, 1, 0}))), .22f, .15f, CarSigns::radio, .04f);
     k.m.st = S(0x101112, M_PLAIN, .6f);
@@ -34084,6 +34815,35 @@ struct CarBuild {
         d.bowF = .18f;
         d.bowR = .13f;
         d.edge = .06f;
+        break;
+      case VK_ITTIFAQ:  // ten years newer than the rest: long wheelbase, blunt nose, a crease from lamp to lamp, high square boot
+        d.plan = {{2.46f, 0},    {2.45f, .30f},  {2.405f, .56f}, {2.29f, .745f}, {2.06f, .855f}, {1.55f, .908f}, {.6f, .922f},
+                  {-.5f, .922f}, {-1.35f, .912f}, {-1.95f, .880f}, {-2.26f, .795f}, {-2.40f, .615f}, {-2.45f, .30f}, {-2.46f, 0}};
+        d.sh = {{-2.46f, 1.01f}, {-2.30f, 1.045f}, {-1.6f, 1.035f}, {0, .985f}, {1.0f, .945f}, {1.6f, .890f}, {2.0f, .830f}, {2.25f, .785f}, {2.46f, .75f}};
+        d.ctr = {{-2.46f, 1.03f}, {-2.33f, 1.085f}, {-1.75f, 1.115f}, {.98f, 1.025f}, {1.5f, .985f}, {2.0f, .900f}, {2.3f, .815f}, {2.46f, .755f}};
+        d.side = {{.17f, .11f},  {.23f, .065f}, {.32f, .024f}, {.42f, .006f}, {.52f, 0},      {.62f, .009f}, {.72f, .017f},
+                  {.795f, .008f}, {.825f, 0},   {.86f, .012f}, {.94f, .030f}, {1.04f, .055f}};
+        d.nose = {{.17f, .14f}, {.24f, .045f}, {.32f, .006f}, {.42f, 0}, {.52f, .010f}, {.575f, .024f}, {.63f, .030f}, {.71f, .055f}, {.79f, .11f}};
+        d.tail = {{.19f, .13f}, {.28f, .035f}, {.42f, 0}, {.58f, .006f}, {.635f, .030f}, {.70f, .034f}, {.86f, .040f}, {.98f, .058f}, {1.06f, .10f}};
+        d.over = {{-1.98f, .080f}, {-1.74f, .014f}, {1.02f, .014f}, {1.16f, .068f}};
+        d.y0 = .18f;
+        d.yb = .27f;
+        d.yF = .575f;
+        d.yR = .635f;
+        d.rs = .042f;
+        d.A[0] = {1.08f, .945f};
+        d.A[1] = {.62f, 1.265f};
+        d.A[2] = {.16f, 1.425f};
+        d.C[0] = {-1.70f, 1.05f};
+        d.C[1] = {-1.36f, 1.335f};
+        d.C[2] = {-1.02f, 1.445f};
+        d.roofUp = .022f;
+        d.crown = .050f;
+        d.roofW = .590f;
+        d.bulge = .014f;
+        d.bowF = .17f;
+        d.bowR = .11f;
+        d.edge = .052f;
         break;
       case VK_COMPACT:  // three-door hatchback
         d.plan = {{1.95f, 0},   {1.935f, .25f},  {1.87f, .50f},   {1.73f, .675f}, {1.48f, .775f},  {1.1f, .818f}, {.3f, .838f},
@@ -34731,6 +35491,95 @@ struct CarBuild {
     if (hi) {
       MB g(&o.part[VP_TRUNK]);
       flag(g, on(sh.L - .30f, .87f, .006f), .24f, .050f, CarSigns::badge[1]);
+    }
+  }
+  void ittifaq() {
+    const CarDef &c = sh.d;
+    const Finish black = S(0x0d0e10, M_PLAIN, .22f), silver = S(0xb4b9be, M_METAL, .30f, 0, .75f);
+    seatF = S(0xb9a888, M_PLAIN, .62f);
+    inner = S(0x5c5852, M_PLAIN, .72f);
+    handleF = chrome;
+    setHelm(.47f, .33f);
+    o.helmTilt = .42f;
+    hood(2.24f, 1.18f, c.bowF * .8f);
+    trunk(-2.26f, -1.95f, c.bowR * .9f, .46f, c.yR + .012f);
+    // face: a wide barred grille between lamps that sweep back into the wings
+    const float w0 = .612f, w1 = .722f, l0 = .43f, l1 = sh.uOf(2.02f);
+    fascia(o.body, false, 0, sh.uOf(1.96f), c.yF + .006f, {{0, .36f, w0 - .010f, w1 - .010f}, {l0, l1, w0, w1}}, paint);
+    grille(0, .36f, w0 - .010f, w1 - .010f, 0, 3, chrome);
+    surround(o.body, false, 0, .36f, w0 - .010f, w1 - .010f, .017f, chrome);
+    headlamp(l0, l1, w0, w1, .085f, {{.52f, .668f, .043f}, {.65f, .672f, .036f}}, 0, 0, S(0x2a2d31, M_METAL, .25f, 0, .5f));
+    if (hi) {
+      MB m(&o.body);  // the badge is a star of eight points: nobody's trademark
+      m.st = chrome;
+      for (int i = 0; i < 2; i++) {
+        m.X = mTrans(F(0, .662f, 0) + vec3{.012f, 0, 0}) * mQuat(qaxis({1, 0, 0}, i * PI / 4));
+        m.box({0, 0, 0}, {.007f, .029f, .029f});
+      }
+    }
+    // tail: lamps round the corners, a chrome bar over the plate
+    const float r0 = .47f, r1 = sh.L - sh.uOf(-2.10f), v0 = .745f, v1 = sh.sh(sh.L) - .055f, a = lerp(r0, r1, .36f);
+    fascia(o.body, true, .44f, sh.L - sh.uOf(-2.02f), c.yR + .006f, {{r0, r1, v0, v1}}, paint);
+    taillamp(r0, a, v0, lerp(v0, v1, .22f), 2, 0);
+    taillamp(r0, a, lerp(v0, v1, .25f), v1, 0, 0);
+    taillamp(a + .004f, r1, v0 + .012f, v1, 0, 0);
+    both(o.part[VP_TRUNK], [&](Pen &k) {
+      k.m.st = chrome;
+      k.grid(cuts(0, .40f, step), {.838f, .850f, .872f, .884f}, [&](float t, float w) { return B(t, w, w > .845f && w < .88f ? -.020f : -.004f); });
+    });
+    bumper(false, .255f, c.yF, .66f, .285f, .415f, paint);
+    bumper(true, .27f, c.yR, 0, 0, 0, paint);
+    chin(false, .175f, .259f, trim);
+    chin(true, .195f, .274f, black);
+    both(o.part[VP_BUMP_R], [&](Pen &k) {  // a dark apron between the tailpipes with a crease over it, and red reflectors
+      k.m.st = black;
+      k.grid(lin(0, .60f, 8), {.268f, .285f, .385f, .400f}, [&](float t, float w) { return B(t, w, w < .28f || w > .39f ? -.008f : -.016f); });
+      k.m.st = S(0x9a1014, M_PLAIN, .12f);
+      k.grid(lin(.66f, .82f, 4), {.425f, .430f, .452f, .457f}, [&](float t, float w) { return B(t, w, w < .428f || w > .454f ? -.008f : -.015f); });
+      k.m.st = black;
+      k.grid(cuts(0, .62f, step), {.700f, .708f}, [&](float t, float w) { return B(t, w, -.0115f); });
+    });
+    both(o.body, [&](Pen &k) {  // a thread of daylight lamps under each headlamp
+      k.m.st = S(0xf2f8ff, M_GLOW, .3f, .5f);
+      k.grid(lin(l0 + .01f, l1 - .03f, 10), {w0 + .002f, w0 + .014f}, [&](float t, float w) { return F(t, w, -.004f); });
+    });
+    if (hi)
+      both(o.part[VP_BUMP_F], [&](Pen &k) {  // fog lamps
+        k.turn(F(.80f, .36f, .004f) - vec3{.03f, 0, 0}, {1, 0, 0}, {{.052f, .022f}, {.044f, .030f}, {.040f, .012f}, {.001f, .006f}}, 14);
+      });
+    side4(line(.985f, .998f), line(-.09f, -.12f), line(-.10f, -.13f), line(-.90f, -1.12f, .3f, .95f, .03f), 1.98f, -2.04f, paint);
+    glasshouse({{{0, .055f, 0}, {2, -.075f, -.145f}, 0}, {{2, -.165f, -.215f}, {1, .20f, 0}, 1}}, .865f, .925f, chrome, black);
+    seats({s.seat, {-.80f, .60f, 0}}, .60f);
+    shelf(-1.14f, 1.02f, .76f);
+    cockpit(1.10f, -1.14f, 1.00f, .80f, inner);
+    if (hi) {  // the middle of the dashboard: silver wings, a screen, two knobs
+      MB m(&o.body);
+      const vec3 h = o.helm;
+      flag(m, mTrans({h.x + .092f, 1.002f, s.seat.z}) * mQuat(qbasis({0, 0, 1}, norm(vec3{.25f, 1, 0}))), .30f, .085f, CarSigns::dials, .30f);
+      m.st = silver;
+      for (float q_ : {-1.f, 1.f}) m.roundBox({h.x + .155f, .845f, q_ * .150f}, {.022f, .115f, .012f}, .008f);
+      m.roundBox({h.x + .150f, .965f, 0}, {.018f, .010f, .16f}, .006f);
+      m.st = S(0x2f8fe0, M_GLOW, .3f, .22f);
+      m.box({h.x + .118f, .925f, 0}, {.003f, .024f, .085f});
+      m.st = silver;
+      for (float q_ : {-1.f, 1.f}) m.cyl({h.x + .13f, .80f, q_ * .085f}, {h.x + .095f, .80f, q_ * .085f}, .026f, .022f, 14);
+      m.st = S(0x6b4a2e, M_PLAIN, .30f);  // wood along the doors' line of sight
+      m.roundBox({h.x + .152f, .885f, .50f}, {.012f, .016f, .24f}, .006f);
+    }
+    underside(.19f, 2.26f, -2.28f, .78f);
+    exhaust(-2.44f, .24f, .52f, .036f, .20f, true);
+    engineBay(1.10f, 2.16f, .70f, .34f, .86f, 6, 0x2c2e31);
+    boot(-2.28f, -1.76f, .68f, .42f, 1.0f);
+    plates(.50f, .735f, VP_TRUNK);
+    mirrors(.86f, 1.045f, paint);
+    doorStrips(.36f, .030f, .985f, -.09f, -.10f, -.90f, chrome);
+    if (hi) {
+      MB g(&o.body);
+      g.st = paint;
+      vec3 p = sh.roof(.90f, 0);
+      g.roundBox(p + vec3{0, .028f, 0}, {.075f, .026f, .012f}, .010f);  // aerial fin
+      MB q(&o.part[VP_TRUNK]);
+      flag(q, on(sh.L - .30f, .955f, .006f), .24f, .040f, CarSigns::badge[8]);
     }
   }
   void compact() {
@@ -35838,6 +36687,9 @@ struct CarBuild {
       case VK_SEDAN:
         sedan();
         break;
+      case VK_ITTIFAQ:
+        ittifaq();
+        break;
       case VK_COMPACT:
         compact();
         break;
@@ -35871,10 +36723,10 @@ struct CarBuild {
 };
 
 // ---- wheels ----
-enum WheelStyle { WS_COVER, WS_POLICE, WS_FIVE, WS_MULTI, WS_AERO, WS_MUSCLE, WS_EXOTIC, WS_SIX, WS_TRUCK, WS_LIMO, WS_BUS, WS_N };
+enum WheelStyle { WS_COVER, WS_POLICE, WS_FIVE, WS_MULTI, WS_AERO, WS_MUSCLE, WS_EXOTIC, WS_SIX, WS_TRUCK, WS_LIMO, WS_BUS, WS_TEN, WS_N };
 // Centred on the hub, outer face towards +z. lod 0 near, 1 middle, 2 near but spinning too fast to see the spokes.
 static void buildWheel(Mesh &o, float R_, float W, int st, int lod) {
-  static const float ra[WS_N] = {.60f, .60f, .64f, .66f, .60f, .60f, .70f, .62f, .56f, .60f, .60f};
+  static const float ra[WS_N] = {.60f, .60f, .64f, .66f, .60f, .60f, .70f, .62f, .56f, .60f, .60f, .69f};
   const float rr = R_ * ra[st], h = W * .5f;
   Pen k(&o);
   k.hy = 0;
@@ -35922,7 +36774,7 @@ static void buildWheel(Mesh &o, float R_, float W, int st, int lod) {
                 : st == WS_LIMO || st == WS_MUSCLE ? chr
                                                    : alloy;
   if (mid) {
-    bool sp = st == WS_FIVE || st == WS_EXOTIC || st == WS_SIX || st == WS_MUSCLE || st == WS_MULTI;
+    bool sp = st == WS_FIVE || st == WS_EXOTIC || st == WS_SIX || st == WS_MUSCLE || st == WS_MULTI || st == WS_TEN;
     m.st = face;
     turn({{rr, h * .86f}, {rr * .88f, h * .62f}, {rr * .30f, h * .62f}, {.0005f, h * .70f}}, 14);
     if (sp) {
@@ -36046,6 +36898,14 @@ static void buildWheel(Mesh &o, float R_, float W, int st, int lod) {
       for (int i = 0; i < 14; i++) spoke(TAU * i / 14, rr * .22f, rr - .012f, rr * .05f, rr * .07f, h * .74f, h * .82f, .03f);
       hub(rr * .27f, h * .84f, face);
       break;
+    case WS_TEN:
+      rotor();
+      m.st = S(0xc6cacf, M_METAL, .20f, 0, .9f);
+      for (int i = 0; i < 10; i++)
+        spoke(TAU * (i / 2 + .5f) / 5 + (i & 1 ? .20f : -.20f), rr * .16f, rr - .010f, rr * .075f, rr * .085f, h * .74f, h * .88f, .035f, i & 1 ? .07f : -.07f);
+      lugs(5, rr * .27f, h * .70f, .011f);
+      hub(rr * .17f, h * .84f, S(0x34373b, M_METAL, .3f, 0, .6f));
+      break;
     case WS_MUSCLE:
       rotor();
       m.st = S(0x55595d, M_METAL, .4f, 0, .6f);
@@ -36099,7 +36959,8 @@ struct CarArt {
                                          {WS_POLICE},
                                          {WS_POLICE, WS_COVER},
                                          {WS_TRUCK},
-                                         {WS_BUS}};
+                                         {WS_BUS},
+                                         {WS_TEN}};
     w = t[k];
   }
   void init() {
@@ -36688,9 +37549,13 @@ struct SandboxState {
   float nearMissCd = 0;
   // Live visual banners & flashes
   float saherFlash = 0;
-  float bannerT = 0;
-  std::string bannerTitle, bannerSub;
-  unsigned bannerCol = 0xfbb51c;
+  struct Word {
+    std::string title, sub;
+    unsigned col;
+    float t, age;
+  };
+  std::deque<Word> words;  // one at a time; news of the same kind replaces the old
+  bool wordsWait = false;  // the HUD has something bigger to show
   // Daily session & career telemetry (polled by Daily Challenges UI)
   long totalDriftPts = 0, bestCombo = 0;
   float driftMeters = 0, topKmh = 0, airMeters = 0;
@@ -36699,13 +37564,23 @@ struct SandboxState {
   float crateCd[12] = {};
   float trapCd[4] = {};
   void announce(const std::string &t, const std::string &s, unsigned col = 0xfbb51c, float dur = 2.6f) {
-    bannerTitle = t;
-    bannerSub = s;
-    bannerCol = col;
-    bannerT = dur;
+    const std::string kind = t.substr(0, 8);
+    for (auto &w : words)
+      if (w.title.substr(0, 8) == kind) {
+        w = {t, s, col, dur, w.age};
+        return;
+      }
+    if (words.size() > 2) words.erase(words.begin() + 1);
+    if (!words.empty()) words.front().t = std::min(words.front().t, .9f);
+    words.push_back({t, s, col, dur, 0});
   }
 };
 static SandboxState gSand;
+// How much of the screen the page's own bar and touch buttons cover, as fractions: from the top, from the foot, from the left and from the right.
+#ifndef __EMSCRIPTEN__
+static const bool gWasmTouchUi = false;  // the web page's thumb buttons
+#endif
+static float gCover[4] = {};
 // ---- particles, tyre marks and everything else that glows, smokes or splashes ----
 struct Particle {
   vec3 p, v;
@@ -41515,6 +42390,18 @@ static const MotorSpec MOTOR[VK_N] = {
      .030f, 17.3f,
      .008f, 1.4f,
      1.40f},
+    {6,     {0, .1667f, .3333f, .5f, .6667f, .8333f},
+     0x2A,  .12f,
+     900,   8000,
+     4.1f,  .56f,
+     300,   2300,
+     1300,  5600,
+     205,   .6f,
+     520,   .95f,
+     .02f,  3000,
+     .022f, 13.7f,
+     .006f, 2.4f,
+     .92f},  // Ittifaq: a V6 that sings above four thousand
     {4,   {0, .25f, .5f, .75f}, 0, .17f, 1250, 11500, 3.1f, .60f, 420, 3400, 1500, 7800, 250, .4f, 640, 1.0f, .03f, 3600, .030f, 7.9f, .010f, 2.8f,
      .92f},  // sport bike
     {2,  {0, .4375f}, 0,   .20f, 820,  5600, 8.8f,  .66f,  240,   1250, 900,  3100,
@@ -41612,7 +42499,8 @@ struct HornSpec {
 static const HornSpec HORN[VK_N] = {{{404, 511, 0, 0}, 2300, 90, .9f},       {{349, 440, 0, 0}, 2100, 90, .85f},  {{494, 0, 0, 0}, 2600, 110, .7f},
                                     {{440, 554, 659, 0}, 2600, 110, .85f},   {{311, 392, 0, 0}, 2300, 90, 1},     {{330, 415, 0, 0}, 2000, 90, .95f},
                                     {{294, 370, 440, 0}, 1900, 60, .9f},     {{392, 494, 0, 0}, 2400, 100, .95f}, {{370, 466, 0, 0}, 2000, 90, .85f},
-                                    {{147, 185, 220, 294}, 1500, 16, 1.25f}, {{233, 294, 0, 0}, 1500, 30, 1.1f},  {{523, 0, 0, 0}, 3000, 130, .6f},
+                                    {{147, 185, 220, 294}, 1500, 16, 1.25f}, {{233, 294, 0, 0}, 1500, 30, 1.1f},  {{415, 523, 0, 0}, 2400, 100, .8f},
+                                    {{523, 0, 0, 0}, 3000, 130, .6f},
                                     {{415, 0, 0, 0}, 2200, 100, .8f},        {{622, 0, 0, 0}, 3400, 140, .5f},    {{2480, 0, 0, 0}, 9000, 400, 0}};
 
 // What the audio thread is told about one vehicle, every frame.
@@ -45735,7 +46623,8 @@ struct Ears {
           static const int8_t TASTE[VK_N][3] = {{ST_CANDELA, ST_CHATTER, ST_CRATE},  {ST_CHATTER, ST_BLUE, ST_MIRROR},    {ST_MIRROR, ST_GUTTER, ST_CANDELA},
                                                 {ST_MIRROR, ST_CRATE, ST_MIRROR},    {ST_GUTTER, ST_CRATE, ST_GUTTER},    {ST_CRATE, ST_CANDELA, ST_CHATTER},
                                                 {ST_BLUE, ST_MIRROR, ST_BLUE},       {ST_CHATTER, ST_BLUE, ST_CRATE},     {ST_CANDELA, ST_GUTTER, ST_CHATTER},
-                                                {ST_CHATTER, ST_CANDELA, ST_GUTTER}, {ST_BLUE, ST_CHATTER, ST_CANDELA},   {ST_MIRROR, ST_GUTTER, ST_CRATE},
+                                                {ST_CHATTER, ST_CANDELA, ST_GUTTER}, {ST_BLUE, ST_CHATTER, ST_CANDELA},   {ST_CRATE, ST_MIRROR, ST_CRATE},
+                                                {ST_MIRROR, ST_GUTTER, ST_CRATE},
                                                 {ST_GUTTER, ST_GUTTER, ST_BLUE},     {ST_CANDELA, ST_MIRROR, ST_CANDELA}, {}};
           dialGen[in] = c.gen;
           dial[in] = mute ? (int)ST_OFF : rode ? TASTE[c.kind][c.gen % 3] : (int)ST_MIRROR;
@@ -45793,7 +46682,7 @@ static const Feel FEEL[VK_SPORTBIKE] = {{1.02f, 1.06f, .95f, 1.0f, 1.00f, .96f, 
                                         {1.05f, 1.00f, .80f, 1.15f, 1.20f, 1.35f, 4, 6200, 1},    {.98f, 1.08f, 1.0f, .85f, .85f, .93f, 5, 5400, 1},
                                         {.96f, 1.08f, .95f, .75f, .70f, .93f, 5, 5600, 1},        {1.05f, 1.07f, .70f, 1.2f, 1.10f, 1.02f, 5, 6000, 1},
                                         {.97f, 1.10f, 1.0f, .85f, .75f, .93f, 5, 4800, 1.3f},     {.95f, 1.12f, .95f, .7f, .50f, .92f, 5, 3400, 1.7f},
-                                        {.95f, 1.14f, .95f, .62f, .40f, .92f, 5, 2700, 2.0f}};
+                                        {.95f, 1.14f, .95f, .62f, .40f, .92f, 5, 2700, 2.0f},     {1.06f, 1.04f, .62f, 1.35f, 1.25f, 1.12f, 5, 6900, 1.12f}};
 
 // What a kind of vehicle is like from outside: where its skin is, how far each node may move and what it takes to bend it.
 struct Hull {
@@ -45813,6 +46702,7 @@ struct Hull {
                                       {.98f, 1, 1, 1, 1, .82f, .54f},
                                       {1, 1, 1, 1, 1, .84f, .78f},
                                       {1, 1, 1, 1, 1, 1, .98f},
+                                      {.68f, .76f, .98f, 1, .80f, .66f, .54f},
                                       {.8f, .9f, .75f, .8f, .9f, 1, .8f},
                                       {.6f, .7f, .6f, .7f, .8f, 1, .8f},
                                       {.7f, .9f, .8f, .6f, .8f, 1, .8f},
@@ -46890,6 +47780,57 @@ static Ground underWheel(vec3 p, vec3 dir, float r, float yMax) {
 static float gearTop(const VehSpec &s, const Feel &f, int g) {
   return s.vmax * 1.05f * powf(.27f, (float)(f.gears - g) / (f.gears - 1));
 }  // speed at the red line in gear g
+// How ready a car is to be thrown about by the player: 0 never, 1 a drift car.
+static float drifty(int kind) {
+  switch (kind) {
+    case VK_ITTIFAQ:
+      return 1;
+    case VK_SEDAN:
+    case VK_SPORT:
+    case VK_MUSCLE:
+      return .85f;
+    case VK_COMPACT:
+    case VK_CAB:
+    case VK_POLICE:
+      return .7f;
+    case VK_SUV:
+      return .5f;
+    default:
+      return 0;
+  }
+}
+// What starts and ends the player's slides. Throwing the wheel from one side to the other at speed with the foot down starts the swing, and so does the
+// handbrake; standing on the brake with the wheel turned locks everything and spins the car. Plain cornering and plain braking do neither.
+static void slideMood(Vehicle &c, float V, float beta, float thr, float brk, bool dead, float dt) {
+  const float keen = c.driver == DR_PLAYER && !dead ? drifty(c.kind) : 0;
+  const int wheels = (c.contact[0] != 0) + (c.contact[1] != 0) + (c.contact[2] != 0) + (c.contact[3] != 0);
+  if (keen <= 0 || (wheels < 2 && c.twirl == 0)) {
+    c.swing = damp(c.swing, 0, 5, dt);
+    c.twirl = c.brakeT = 0;
+    return;
+  }
+  const float st = c.in.steer;
+  c.flickT += dt;
+  bool flick = false;
+  if (fabsf(st) > .55f) {
+    const int8_t q = st > 0 ? 1 : -1;
+    flick = c.flickS == -q && c.flickT < .50f && V > lerp(17.f, 11.f, keen);
+    c.flickS = q;
+    c.flickT = 0;
+  }
+  const bool out = c.in.hand && V > 6 && fabsf(beta) > .14f, on = c.swing > .5f;
+  const bool stay = on && V > 6 && thr > .12f && (fabsf(beta) > .10f || fabsf(st) > .25f || c.flickT < .35f);
+  c.swing = damp(c.swing, (flick && thr > .3f) || out || stay ? 1.f : 0.f, (flick || out) ? 14 : 4, dt);
+  // the spin
+  const bool hard = brk > .72f && fabsf(st) > .5f;
+  c.brakeT = hard && V > lerp(19.f, 11.f, keen) ? c.brakeT + dt : hard && c.twirl != 0 ? c.brakeT : 0;
+  if (c.twirl == 0 && c.brakeT > lerp(.42f, .16f, keen)) c.twirl = sgn(st);
+  if (c.twirl != 0) {
+    const bool held = brk > .5f && V > 3.5f;
+    if (!held) c.twirl *= expf(-1.1f * dt);  // let go: it comes round to face the way it is going, and catches
+    if ((!held && fabsf(beta) < .55f) || fabsf(c.twirl) < .35f || V < 2.5f) c.twirl = 0, c.brakeT = 0;
+  }
+}
 // Suspension, tyres, engine and steering of a car for one tick: changes its velocity and spin.
 static void driveCar(Shell &b, float dt) {
   Vehicle &c = *b.c;
@@ -46899,6 +47840,10 @@ static void driveCar(Shell &b, float dt) {
   bool dead = c.wrecked || c.health <= 0 || c.wetT > 1.5f;
   vec3 up{0, 1, 0};
   float thr = dead ? 0 : c.in.thr, brk = c.in.brk;
+  if (c.twirl != 0 && thr < 0) {  // going backwards for half of the spin does not turn the brake into the throttle
+    brk = std::max(brk, -thr);
+    thr = 0;
+  }
   if (thr < 0 && sp > 1.2f) {
     brk = std::max(brk, -thr);
     thr = 0;
@@ -46916,6 +47861,7 @@ static void driveCar(Shell &b, float dt) {
   if (sp > 3) want = clampf(want + clampf(beta * .62f, -.42f, .42f), -s.steer, s.steer);
   float quick = (fabsf(want) < fabsf(c.steer) || want * c.steer < 0 ? 11 : 6.5f) * f.turn;
   c.steer = damp(c.steer, want, quick, dt);
+  slideMood(c, V, beta, thr, brk, dead, dt);
   // engine and automatic gearbox
   float fwd = 0;
   {
@@ -46996,10 +47942,10 @@ static void driveCar(Shell &b, float dt) {
     float st = (front ? c.steer : 0) + c.toe[w], cs = cosf(st), sn = sinf(st);
     vec3 u = norm(projPlane(X * cs + Z * sn, n)), r = cross(u, n);
     float vx = dot(vc, u), vy = dot(vc, r), hold = N0[w] / CAR_G / dt, over = N[w] / N0[w],
-          mu = s.grip * (front ? f.front : f.rear) * surfaceGrip(g[w].surf) * wet * (1.04f - .06f * std::min(over, 3.f)) * (1 - 1.1f * fabsf(c.toe[w])),
+          mu = s.grip * (c.twirl != 0 ? .50f : front ? f.front : f.rear * (1 - .22f * c.swing)) * surfaceGrip(g[w].surf) * wet * (1.04f - .06f * std::min(over, 3.f)) * (1 - 1.1f * fabsf(c.toe[w])),
           F = mu * N[w];
     float drive = push * (front ? s.drive : 1 - s.drive) * .5f, stop = brk * s.brake * N[w] + (c.thr < .05f ? .045f : .012f) * N[w], fx_, fy;
-    bool lock4 = c.in.hand && !front;
+    bool lock4 = (c.in.hand || c.twirl != 0) && !front;
     float sl;
     if (lock4) {
       float v = sqrtf(vx * vx + vy * vy) + 1e-4f, q = std::min(F * (a > 4 ? .66f : 1.f), v * hold * .5f) / v;
@@ -47074,8 +48020,17 @@ static void driveCar(Shell &b, float dt) {
   float turn = -dot(c.w, b.Y);
   if (down >= 2) {  // the arcade part: the handbrake throws the tail round, and Hajwala drift slides stay controllable at wide Saudi angles
     const bool hajwala = c.driver == DR_PLAYER && s.cls == VC_CAR && V > 8.f && fabsf(beta) > .20f && fabsf(beta) < 1.42f;
-    if (c.in.hand && V > 4 && turn * c.in.steer < 2.1f) yaw(c.in.steer * (c.driver == DR_PLAYER ? 4.9f : 4.2f) * f.hand * sat(V / 9) * dt);
-    if (!c.in.hand && V > 4) {
+    if (c.twirl != 0) {  // round and round, as long as he stands on it and it still moves
+      yaw((sgn(c.twirl) * (1.0f + 3.9f * sat(V / 11)) - turn) * std::min(1.f, 6.5f * dt));
+    } else if (c.swing > .3f && V > 6 && !c.in.hand && fabsf(beta) < 1.5f) {
+      // the swing: the nose goes to the side he steers to, as far out as the speed allows, and hangs there or sweeps right through to the other
+      const float far_ = .86f * sat(V / 16) * (1 - .35f * smooth(30, 55, V)), hold = fabsf(c.in.steer) > .1f ? 1.f : .34f,
+                  to = -c.in.steer * far_, rate = clampf((beta - to) * 4.3f * hold, -3.7f, 3.7f);
+      yaw((rate - turn) * std::min(1.f, 8.5f * c.swing * dt));
+      const vec3 way = flat(c.v) * (1 / std::max(1.f, len(flat(c.v))));
+      c.v += way * (CAR_G * .62f * sat(thr) * sinf(std::min(fabsf(beta), 1.2f)) * smooth(40, 24, V) * c.swing * dt);  // the slide costs little while the foot is down
+    } else if (c.in.hand && V > 4 && turn * c.in.steer < 2.1f) yaw(c.in.steer * (c.driver == DR_PLAYER ? 4.9f : 4.2f) * f.hand * sat(V / 9) * dt);
+    if (!c.in.hand && V > 4 && c.twirl == 0 && !(c.swing > .3f && fabsf(beta) < 1.5f)) {
       const bool past = fabsf(beta) > 1.62f;
       const float al = past ? beta - sgn(beta) * PI : beta;  // past broadside he swings on round, tail first, instead of back
       float restore = hajwala && c.in.thr > .1f ? .44f : 1.f;
@@ -47083,7 +48038,7 @@ static void driveCar(Shell &b, float dt) {
       if (!past && turn * beta < 0) yaw(-turn * std::min(1.f, sat((fabsf(beta) - .38f) * 3) * (hajwala ? 6.5f : 11.f) * dt));
       if (hajwala && fabsf(c.in.steer) > .15f) yaw(c.in.steer * 1.65f * sat(V / 16) * dt);
     }
-    float mx = CAR_G * s.grip * 1.3f / std::max(a, 5.f) + (c.in.hand ? 1.55f : hajwala ? .65f : .15f);
+    float mx = CAR_G * s.grip * 1.3f / std::max(a, 5.f) + (c.twirl != 0 ? 4.6f : c.swing > .3f ? 3.f : c.in.hand ? 1.55f : hajwala ? .65f : .15f);
     if (fabsf(turn) > mx) yaw(-sgn(turn) * std::min(fabsf(turn) - mx, 1.f) * 7 * dt);
     if (fabsf(c.in.steer) < .05f) yaw(-turn * std::min(1.f, .9f + a * .03f) * dt);
   } else if (!down) {
@@ -50012,12 +50967,26 @@ inline void Garage::draw(const Snap &s, const View &vw) {
         if (!q && k != VK_BUS && (id >> 20 & 15) == 0) continue;
         mat4 P = f.plate[q];
         if (dn) P = mTrans(latticeAt(sp, dn, {P.m[12], P.m[13], P.m[14]})) * P;
-        R.inst(&A.plate[k == VK_CAB ? 14 + (id & 1) : id % 14], (on_ >= 0 && o.loose >> on_ & 1 ? X * hg.pose(o, on_) : X) * P);
+        R.inst(&A.plate[k == VK_CAB ? 14 + (id & 1) : k == VK_ITTIFAQ ? 16 + (id & 3) : id % 14], (on_ >= 0 && o.loose >> on_ & 1 ? X * hg.pose(o, on_) : X) * P);
       }
     // people: posed and steering close by, frozen stand-ins farther off, fares and passengers in the back
     if (Z > 40) continue;
     if (o.driver >= 0) {
       bool me = o.driver == DR_PLAYER;
+      if (me && gInside) {  // needles that move
+        const vec3 ax = norm(vec3{.25f, 1, 0}), c = vec3{f.helm.x + .086f, dashTop(k) + .012f, sp.seat.z};
+        const mat4 was = cm.X;
+        cm.X = X;
+        cm.st = S(0xff5a28, M_GLOW, .4f, .5f);
+        const float val[2] = {len(s.vel) * 2.237f / 140, o.rpm / 8000};
+        for (int q = 0; q < 2; q++) {
+          const float a = lerp(3.9f, -.76f, sat(val[q])), z0 = q ? .0506f : -.058f;
+          const vec3 d = vec3{0, 0, 1} * cosf(a) + ax * sinf(a), n = vec3{0, 0, 1} * -sinf(a) + ax * cosf(a), b = c + vec3{0, 0, z0};
+          cm.quad(b - n * .0022f, b + d * .037f - n * .0008f, b + d * .037f + n * .0008f, b + n * .0022f);
+          cm.quad(b + n * .0022f, b + d * .037f + n * .0008f, b + d * .037f - n * .0008f, b - n * .0022f);
+        }
+        cm.X = was;
+      }
       vec3 hd = o.p + qrot(o.q, sp.seat + vec3{0, .7f, 0});
       if (me && !(s.flags & SNF_HIDE)) {
       } else if (len(hd - vw.eye) < .5f) {
@@ -50121,7 +51090,7 @@ struct Streets {
       way.push_back(w);
     };
     for (const Road &r : gMap.road)
-      add(r.p, r.hw, r.spd, r.n0, r.n1, !r.fwd.empty(), !r.back.empty(), !r.fwd.empty() && !r.back.empty() && (r.kind == RK_AVENUE || r.kind == RK_BRIDGE));
+      add(r.p, r.hw, r.spd, r.n0, r.n1, !r.fwd.empty(), !r.back.empty(), !r.fwd.empty() && !r.back.empty() && (r.kind == RK_AVENUE || r.kind == RK_BRIDGE || r.kind == RK_RIYADH));
     {
       int a = gMap.grid[A10][47], b = gMap.grid[A9][47];
       add({gMap.node[a].p, gMap.node[b].p}, 5, 7, a, b, true, true, false);
@@ -51207,6 +52176,7 @@ struct WalkNet {
           loop(p, 2.4f, 5.1f, CURB, b.id * 4 + k++, SIDE,
                [](vec3 a, vec3 c) { return fabsf(a.z - BR_Z) < 14 && fabsf(c.z - BR_Z) < 14 && std::min(a.x, c.x) < avX(A10) - 9; });
     }
+    for (auto &b : riyadh()) loop(riyadhPad(b), 2.9f, b.kind == RBlock::SHORE ? 6.f : 5.2f, CURB, 9400 + b.id, SIDE);
     {
       Poly pk = {{272, -1405}, {784, -1405}, {784, -921}, {272, -921}};
       loop(pk, 2.4f, 4.7f, CURB, 9000, SIDE);
@@ -52124,6 +53094,9 @@ struct Life {
         case DS_JERSEY:
           a = hourly(h, .16f, .14f, .04f);
           break;
+        case DS_TAHLIA:  // the evening is when everybody goes out
+          a = hourly(h, .34f, .72f, .30f);
+          break;
         default:
           a = hourly(h, .2f, .15f, .05f);
       }
@@ -52325,7 +53298,7 @@ struct Life {
     const bool light = h > 6.2f && h < 20, times = ds == DS_THEATER && p.x > 200;
     n.want = r.r(1.05f, 1.62f);
     n.lat = clampf(n.lat, at(n.link).lo, at(n.link).hi);
-    n.look = randomLook(r);
+    n.look = ds == DS_TAHLIA ? riyadhLook(r) : randomLook(r);
     const bool green = kind == WalkNet::PATH || kind == WalkNet::DRIVE || kind == WalkNet::PIER,
                home = kind == WalkNet::TOWN || ds == DS_HELLS || ds == DS_TURTLE || ds == DS_UPPER;
     if ((times || ds == DS_BRIDGE) && u < .34f) {
@@ -59730,6 +60703,12 @@ struct Player {
     drawProj(b);
     if (s.flags & SNF_HIDE) return;
     bool hide = false;
+    if (gInside && s.mode == PM_CAR && len(v.eye - s.sk.j[J_HEAD]) < .8f) {
+      gHeadless = true;
+      drawPerson(b, s.sk, look, 0);
+      gHeadless = false;
+      return;
+    }
     if (hide || len(v.eye - s.sk.j[J_HEAD]) < .42f) return;
     drawPerson(b, s.sk, look, 0);
     drawItem(s.sk, s.item, s.aim);
@@ -63731,9 +64710,12 @@ struct ModeCam {
   float climb = 0, tightT = 0, dodge = 0, dodgeTo = 0, hid = 0, yaw = 0, pitch = .14f, dist = 4, fov = 1.05f, freeT = 0, roll = 0, side = .34f, revT = 0,
         back = 0, over = 0, lift = 0, blend = 1, clock = 0;
   vec3 eye, piv, oldEye, oldAt, relEye, relAt;
-  float oldFov = 1, seat = 0, seen = 0, spin = 0, hd0 = 0, clear = 0;
+  float oldFov = 1, seat = 0, seen = 0, spin = 0, hd0 = 0, clear = 0, gaze = 0, fw_ = 0;
+  vec3 relV;
   bool init = false;
-  bool through = false;
+  bool through = false, inside = false;  // inside: looking out of the driver's eyes, in cars made for it
+  static bool cockpit(int kind) { return kind == VK_ITTIFAQ || kind == VK_SPORT; }
+  vec3 head;     // how the driver's head hangs back from what the car does
   int mode = 0, was = -1;  // mode: C key, 0 normal 1 far 2 close. lift: looking down on him when his back is to a wall. climb: looking over the car behind his.
                            // dodge: a step sideways when something slim hides him. over: seconds since it all ended
   void look(float mx, float my) {
@@ -63827,6 +64809,7 @@ struct ModeCam {
         yaw = wrapPi(yaw + clampf(wrapPi(s.heading - yaw) * (1 - expf(-2.6f * dt)), -2.4f * dt, 2.4f * dt) *
                                smooth(0, .5f, seat));  // just got in: round to the back of it
       const float up = qrot(vs->q, {0, 1, 0}).y, fw = dot(s.vel, F);
+      fw_ = fw;
       spin = damp(spin, fabsf(wrapPi(s.heading - hd0)) / std::max(dt, 1e-3f), 6, dt);
       hd0 = s.heading;
       const bool tumble = up < .55f || spin > 3.2f;
@@ -63849,7 +64832,7 @@ struct ModeCam {
       if (bike) wantRoll = vs->lean * .38f;
       vy = yaw;
       if (player.lookBack) vy = s.heading + (revT > .8f ? 0 : PI);
-      hood = mode == 2 && !ended;
+      hood = mode >= 2 && !ended;
     } else {
       seat = back = revT = 0;
       const bool aim = player.aiming && s.mode == PM_FOOT;
@@ -63908,7 +64891,27 @@ struct ModeCam {
     side = damp(side, wantSide, 6, dt);
     roll = damp(roll, wantRoll, 5, dt);
     vec3 at;
-    if (hood) {  // on the bonnet, or over the bars; looks out of the back with V
+    inside = gInside = hood && vs && mode == 3 && cockpit(vs->kind);
+    R.nearZ = inside ? .10f : .16f;
+    if (inside) {
+      const vec3 X = qrot(vs->q, {1, 0, 0}), Y = qrot(vs->q, {0, 1, 0}), Z = qrot(vs->q, {0, 0, 1});
+      const vec3 pull{clampf(dot(s.vel - relV, X) / std::max(dt, .004f), -14.f, 14.f), 0, clampf(dot(s.vel - relV, Z) / std::max(dt, .004f), -14.f, 14.f)};
+      relV = s.vel;
+      head = vec3{damp(head.x, -pull.x * .0045f, 6, dt), 0, damp(head.z, -pull.z * .0050f, 6, dt)};
+      const vec3 st = VEH[vs->kind].seat;
+      eye = vs->p + qrot(vs->q, vec3{st.x + .03f + head.x, dashTop(vs->kind) + (vs->kind == VK_SPORT ? .205f : .265f), st.z + head.z});
+      // looks where the car is going when it slides, and wherever he turns his head
+      const float slip = sp > 5 && fw_ > 0 ? clampf(wrapPi(atan2f(s.vel.z, s.vel.x) - s.heading), -.75f, .75f) * .55f : 0;
+      gaze = damp(gaze, freeT > 0 ? clampf(wrapPi(yaw - s.heading), -2.5f, 2.5f) : player.lookBack ? PI : slip, freeT > 0 ? 30 : 7, dt);
+      const float dn = freeT > 0 ? clampf(pitch, -.6f, .7f) : .085f;
+      const vec3 f = X * cosf(gaze) + Z * sinf(gaze);
+      at = eye + f * (6 * cosf(dn)) - Y * (6 * sinf(dn));
+      v.up = norm(lerp(vec3{0, 1, 0}, Y, .92f));
+      if (freeT < 0) yaw = s.heading;
+      fov = damp(fov, 1.16f, 12, dt);
+      roll = damp(roll, 0, 5, dt);
+      dist = 2;
+    } else if (hood) {  // on the bonnet, or over the bars; looks out of the back with V
       const VehSpec &q = VEH[vs->kind];
       float x = bike ? .30f : q.half.x * .30f, y = bike ? q.seat.y + .78f : bodyTop(vs->kind, x) + .24f;
       if (!bike && bodyTop(vs->kind, q.half.x * .9f) > q.cy + q.half.y * .6f) {
@@ -64256,7 +65259,7 @@ struct Moments {
   static std::string money(long v) { return "$" + commas(v); }
   static std::string a_(int kind) {
     static const char *n[VK_N] = {"A CAB", "A SEDAN", "A COMPACT", "A SPORTS CAR", "A MUSCLE CAR", "AN SUV",    "A LIMO",   "A POLICE CAR",
-                                  "A VAN", "A TRUCK", "A BUS",     "A MOTORCYCLE", "A CHOPPER",    "A SCOOTER", "A BICYCLE"};
+                                  "A VAN", "A TRUCK", "A BUS",     "AN ITTIFAQ", "A MOTORCYCLE", "A CHOPPER",    "A SCOOTER", "A BICYCLE"};
     return n[kind];
   }
   void close() {
@@ -65024,6 +66027,32 @@ inline void Traffic::init() {
           spot.push_back(o);
         }
   }
+  {  // along the wide roads of Riyadh, between the last lane and the kerb
+    Rng q(4242);
+    auto row = [&](vec3 a, vec3 b) {
+      const float L = len(b - a);
+      const vec3 d = (b - a) / L;
+      for (float t = 0; t < L; t += 7.2f) {
+        const vec3 p = a + d * t;
+        bool clear = q.chance(.44f);
+        for (vec2 c : RING) clear &= len(vec2{p.x - c.x, p.z - c.y}) > 66;
+        clear &= fabsf(p.z + 340) > 30 || p.x < 2570;           // the way into the arena
+        clear &= !(p.z < 160 && p.x > 2925 && p.x < 2995);
+        if (!clear) continue;
+        Spot o;
+        o.p = p;
+        o.yaw = atan2f(d.z, d.x) + q.r(-.012f, .012f);
+        const float f = q.f();
+        o.kind = (int8_t)(f < .20f ? VK_ITTIFAQ : f < .46f ? VK_SEDAN : f < .70f ? VK_SUV : f < .80f ? VK_COMPACT : f < .89f ? VK_SPORT : f < .96f ? VK_MUSCLE : VK_VAN);
+        o.locked = q.chance(.25f);
+        spot.push_back(o);
+      }
+    };
+    row({2535.2f, 0, CAUSE_Z0 + 30}, {2535.2f, 0, CAUSE_Z1 - 30});
+    row({2584.8f, 0, CAUSE_Z1 - 30}, {2584.8f, 0, CAUSE_Z0 + 30});
+    row({3190, 0, 137}, {2300, 0, 137});
+    row({2300, 0, 183}, {3190, 0, 183});
+  }
   Rng keep = cars.r;
   cars.r = Rng(5150);
   for (auto &o : spot)
@@ -65054,7 +66083,7 @@ inline float Traffic::density(int id) const {
   };
   float day = .30f + .42f * smooth(5.5f, 7.5f, h) * smooth(24.5f, 20, h) + .28f * peak(8.6f, 2.4f) + .34f * peak(17.6f, 3.2f);
   if (ds == DS_THEATER) day = std::max(day, .85f * smooth(17, 19, h) + .9f * smooth(1.8f, .3f, h));
-  static const float per[] = {4.0f, 5.4f, 5.2f, 5.2f, 5.0f, 4.2f, 4.0f, 3.7f, 0, 2.0f, 3.0f, 0};
+  static const float per[] = {4.0f, 5.4f, 5.2f, 5.2f, 5.0f, 4.2f, 4.0f, 3.7f, 0, 2.0f, 3.0f, 0, 2.3f, 2.0f};
   float k = per[ds];
   if (q.kind == RK_STREET) k *= stHW(33) < q.hw ? .85f : ds == DS_HELLS || ds == DS_TURTLE ? .55f : .72f;
   if (q.kind == RK_BROADWAY) k *= 1.05f;
@@ -65068,10 +66097,11 @@ inline int Traffic::kindFor(int id) {
   const float h = gEnv.hour;
   const bool night = h > 22 || h < 5.5f, work = h > 7 && h < 18, fast = l.spd > 16;
   //                          cab  sedan comp sport musc suv  limo police van truck bus sbike chop scoot bmx
-  static const float city[] = {45, 17, 5, .7f, 1.8f, 7, 1.6f, 1.7f, 6.5f, 3.4f, 0, 1.4f, 1.0f, 1.4f, 2.6f},
-                     hell[] = {33, 22, 9, .5f, 4, 9, .8f, 1.7f, 9, 5, 0, 1.4f, 2.0f, 1.0f, 1.6f},
-                     nj[] = {3, 36, 17, 1.2f, 6, 18, .8f, 1.6f, 9, 6, 0, 1.4f, 2.2f, .6f, 0};
-  const float *t = q.kind == RK_JERSEY ? nj : ds == DS_HELLS || ds == DS_PIERS || ds == DS_BRIDGE || ds == DS_TURTLE ? hell : city;
+  static const float city[] = {45, 17, 5, .7f, 1.8f, 7, 1.6f, 1.7f, 6.5f, 3.4f, 0, 0, 1.4f, 1.0f, 1.4f, 2.6f},
+                     hell[] = {33, 22, 9, .5f, 4, 9, .8f, 1.7f, 9, 5, 0, 0, 1.4f, 2.0f, 1.0f, 1.6f},
+                     nj[] = {3, 36, 17, 1.2f, 6, 18, .8f, 1.6f, 9, 6, 0, 0, 1.4f, 2.2f, .6f, 0};
+  static const float riyadh_[] = {5, 30, 9, 3.2f, 5, 24, 1.6f, 1.6f, 5, 2, 0, 22, 1.2f, .5f, 1.0f, 0};
+  const float *t = ds == DS_TAHLIA || ds == DS_CAUSEWAY ? riyadh_ : q.kind == RK_JERSEY ? nj : ds == DS_HELLS || ds == DS_PIERS || ds == DS_BRIDGE || ds == DS_TURTLE ? hell : city;
   float w[VK_N], sum = 0;
   for (int k = 0; k < VK_N; k++) w[k] = t[k];
   if (l.right < 0 && (q.kind == RK_AVENUE || q.hw > 8) && !fast && ds != DS_JERSEY) w[VK_BUS] = night ? 3 : 11;
@@ -65630,7 +66660,7 @@ inline void Traffic::parked(vec3 c) {
 // ---- how they drive ----------------------------------------------------------
 // think() looks at the road ahead and asks for an acceleration, move() carries it out, ponder() takes the slower decisions: lanes, stops, horns.
 
-static const float HANDS[VK_N] = {1, 1, 1.12f, 1, 1, 1, .8f, 1, .95f, .82f, .72f, 1.25f, 1.15f, 1.15f, 1.15f};  // how briskly each kind takes a bend
+static const float HANDS[VK_N] = {1, 1, 1.12f, 1, 1, 1, .8f, 1, .95f, .82f, .72f, 1.05f, 1.25f, 1.15f, 1.15f, 1.15f};  // how briskly each kind takes a bend
 
 inline int Traffic::pick(const Agent &a, int id) {  // the way across the next junction
   const auto &nx = gMap.lane[id].next;
@@ -66234,7 +67264,7 @@ inline void Traffic::blow(Agent &a, float loud) {
   a.honk = r.r(.35f, .75f);
   if (clock_ < gTime - .001f || (gTime - hornAt < .16f && gTime >= hornAt)) return;
   hornAt = gTime;
-  static const float P[VK_N] = {1, .94f, 1.22f, 1.05f, .86f, .9f, .92f, 1, .97f, .72f, .66f, 1.3f, 1.05f, 1.55f, 1};
+  static const float P[VK_N] = {1, .94f, 1.22f, 1.05f, .86f, .9f, .92f, 1, .97f, .72f, .66f, 1.05f, 1.3f, 1.05f, 1.55f, 1};
   noiseAt(a.kind == VK_BMX ? SX_BELL : SX_HORN, a.p + vec3{0, 1, 0}, loud, P[a.kind] * lerp(.96f, 1.04f, (a.gen & 31) / 31.f));
   if (a.kind != VK_BMX) gEvents.push(EV_HORN, a.p, 1, a.car, a.drv);
 }
@@ -71503,6 +72533,7 @@ struct Ink {
     ph = h;
     H = 720;
     W = H * w / std::max(1, h);
+    if (W < 470) H *= 470 / W, W = 470;  // a phone held upright: room for a line of words
     px = H / std::max(1, h);
     vb.clear();
     tf = Tf();
@@ -71739,7 +72770,33 @@ struct Ink {
 
   // ---- small parts used everywhere ----
   char label[27] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  static const char *pad(const std::string &k) {  // on a phone: what the button on the glass says
+    const int m = hero.mode;
+    const bool car = m == PM_CAR || m == PM_BIKE, board = m == PM_BOARD;
+    if (k == "W") return car ? "GAS" : "STICK";
+    if (k == "S") return car ? "BRAKE" : "STICK";
+    if (k == "A") return "LEFT";
+    if (k == "D") return "RIGHT";
+    if (k == "WASD") return "STICK";
+    if (k == "SPACE") return m == PM_CAR ? "DRIFT" : board ? "OLLIE" : m == PM_BIKE ? "HOP" : "JUMP";
+    if (k == "SHIFT") return m == PM_CAR ? "NITRO" : board ? "MANUAL" : m == PM_BIKE ? "WHEELIE" : "SPRINT";
+    if (k == "F") return car ? "EXIT" : "ENTER";
+    if (k == "G") return board ? "OFF" : "BOARD";
+    if (k == "J") return board ? "KICK" : "HIT";
+    if (k == "E") return "ACT";
+    if (k == "M") return "MAP";
+    if (k == "Z") return "REPLAY";
+    if (k == "H") return "HORN";
+    if (k == "Q") return "AIM";
+    if (k == "R" || k == "B" || k == "V") return "TOOLS";
+    if (k == "TAB" || k == "ESC") return "MENU";
+    return nullptr;
+  }
   std::string mark(std::string k) const {
+#ifdef __EMSCRIPTEN__
+    if (gWasmTouchUi)
+      if (const char *p = pad(k)) return p;
+#endif
     if (k.size() == 1 || k == "WASD")
       for (char &c : k)
         if (c >= 'A' && c <= 'Z') c = label[c - 'A'];
@@ -72184,7 +73241,7 @@ struct Hud {
   void corner(float dt) {
     const float xr = ink.W - 28;
 #ifdef __EMSCRIPTEN__
-    float y = (gWasmTouchUi && ink.W < 620) ? 62.f : 24.f;
+    float y = (gWasmTouchUi && ink.W < 620) ? gCover[0] * ink.H + 10 : 24.f;
 #else
     float y = 24;
 #endif
@@ -72439,7 +73496,7 @@ struct Hud {
     if (!s.empty() && isdigit((unsigned char)s[0]) && s.find("ST") != std::string::npos) s = (p.x < avX(A5) ? "W " : "E ") + s;
     return s;
   }
-  void place(const Snap &s, float dt) {
+  float place(const Snap &s, float dt, float yTop) {  // returns the foot of what it wrote in the middle of a phone's screen
     askT -= dt;
     if (askT <= 0) {
       askT = .25f;
@@ -72462,13 +73519,13 @@ struct Hud {
     streetT += dt;
 #ifdef __EMSCRIPTEN__
     const bool touchTop = gWasmTouchUi;
-    float y = touchTop ? (ink.W < 620 ? 174.f : 104.f) : (ink.H - 28 - 168 - 26);
+    float y = touchTop ? yTop + 13 : (ink.H - 28 - 168 - 26);
 #else
     const bool touchTop = false;
     float y = ink.H - 28 - 168 - 26;
 #endif
     float a = sat(distT * 3) * sat((5.2f - distT) * 1.5f), b = sat(streetT * 4) * sat((4 - streetT) * 1.8f);
-    if (b > .01f && !street.empty()) {
+    if (b > .01f && !street.empty() && (!touchTop || fits(y - 13, 26))) {
       Ink::Dim d(ink, b);
       float w = ink.width(FN_DIN, 19, street, .04f) + 24;
       float x = touchTop ? (ink.W * .5f - w * .5f) : (30 - 16 * (1 - sat(streetT * 4)));
@@ -72478,28 +73535,32 @@ struct Hud {
       f.track = .04f;
       ink.text(FN_DIN, 19, x + 12, y + .5f, C(0xffffff), street, -1, f);
       take(x, y - 13, w, 26);
+      if (touchTop) y += 34;
     }
-    if (a > .01f && dist >= 0) {
+    if (a > .01f && dist >= 0 && (!touchTop || fits(y - 16, 32))) {
       const float up = b > .01f ? 1.f : 0.f;
       lift = a < .3f ? up : damp(lift, up, 16, dt);
-      y -= 30 * lift;
+      if (!touchTop) y -= 30 * lift;
       std::string n = DS_NAME[dist];
       Fx f = ol(2.8f, Ink::NIGHT, 2);
       f.track = .02f;
       if (touchTop) {
+        const float w = ink.width(FN_MARK, 24, n, .02f);
         ink.text(FN_MARK, 24, ink.W * .5f, y, C(0xffffff, a), n, 0, f);
+        take(ink.W * .5f - w * .5f, y - 16, w, 32);
+        y += 34;
       } else {
         Ink::Turn r(ink, 30, y, -.03f);
         ink.text(FN_MARK, 30, 30 - 20 * (1 - sat(distT * 3)), y, C(0xffffff, a), n, -1, f);
         take(28, y - 24, ink.width(FN_MARK, 30, n, .02f), 42);
       }
     }
-    if (nameT < 3.6f && dialA > .1f) {
+    if (nameT < 3.6f && dialA > .1f && (!touchTop || fits(y - 14, 54))) {
       float q = sat(nameT * 4) * sat((3.6f - nameT) * 2.4f), z = touchTop ? 24.f : 29.f;
       const std::string &n = dialName;
       float w = ink.width(FN_MARK, z, n);
       float x = touchTop ? (ink.W * .5f + w * .5f + 6.f) : (ink.W - 30.f);
-      float yy = touchTop ? (ink.W > ink.H ? ink.H - 150.f : cornerY + 132.f) : (ink.H - 28 - 168 - 30);
+      float yy = touchTop ? y + 12 : (ink.H - 28 - 168 - 30);
       Ink::Dim d(ink, q);
       Ink::Turn r(ink, x, yy, -.045f);
       {
@@ -72508,7 +73569,9 @@ struct Hud {
       }
       ink.text(FN_MARK, z, x - 6, yy, C(Ink::NIGHT), n, 1);
       take(x - w - 26, yy - 26, w + 40, 54);
+      if (touchTop) y += 56;
     }
+    return touchTop ? y - 13 : yTop;
   }
 
   // ---- meters around the rider ----
@@ -72718,7 +73781,7 @@ struct Hud {
     taskT += dt;
     taskA = damp(taskA, gDash.task.empty() ? 0.f : 1.f, 9, dt);
     if (gDash.task.empty() || taskA < .02f) return y;
-    const auto l = set(18, gDash.task, 262);
+    const auto l = set(18, gDash.task, ink.W < 620 ? 224 : 262);
     float w = 0;
     for (auto &q : l) w = std::max(w, lineW(q, 18));
     const float h = 16 + l.size() * 22.f, x = 28 - 30 * (1 - taskA), W_ = w + 58;
@@ -72736,7 +73799,7 @@ struct Hud {
     if (s != tipSeen && !s.empty()) {
       tipSeen = s;
       tipIn = 0;
-      tipSet = set(18, s, 268);
+      tipSet = set(18, s, ink.W < 620 ? 230 : 268);
     }
     tipIn += dt;
     bool on = !s.empty() && left > 0;
@@ -72771,8 +73834,9 @@ struct Hud {
   }
   float topCentre(const Snap &s, float dt) {
     const float X = ink.W * .5f;
-    float y = 20;
-    static const char *BM[] = {"CHASE CAMERA", "WIDE CAMERA", "LOW CAMERA"}, *CM[] = {"NORMAL CAMERA", "FAR CAMERA", "HOOD CAMERA"},
+    float y = std::max(20.f, gCover[0] * ink.H + 10);
+    if (narrow()) y = std::max({y, leftY + 4, ink.W < 620 ? cornerY + 8 + (gWasmTouchUi ? 122 * dialA : 0.f) : 0.f});  // a phone held upright: under the task and the score, not over them
+    static const char *BM[] = {"CHASE CAMERA", "WIDE CAMERA", "LOW CAMERA"}, *CM[] = {"NORMAL CAMERA", "FAR CAMERA", "HOOD CAMERA", "DRIVER'S EYES"},
                       *FM[] = {"NORMAL CAMERA", "FAR CAMERA", "SHOULDER CAMERA"};
     if (!seeded) {
       camSeen[0] = cam.mode;
@@ -72784,7 +73848,7 @@ struct Hud {
     if (cam.mode != camSeen[0] || mcam.mode != camSeen[1]) {
       camSeen[0] = cam.mode;
       camSeen[1] = mcam.mode;
-      say(s.mode == PM_BOARD ? BM[cam.mode % 3] : s.mode == PM_CAR ? CM[mcam.mode % 3] : FM[mcam.mode % 3], IC_TAPE);
+      say(s.mode == PM_BOARD ? BM[cam.mode % 3] : s.mode == PM_CAR ? CM[mcam.mode & 3] : FM[mcam.mode % 3], IC_TAPE);
     }
     if (snd.music != musicSeen) {
       musicSeen = snd.music;
@@ -72801,8 +73865,11 @@ struct Hud {
       song = gDash.song;
       if (!station.empty() && (st || !song.empty())) tuneT = 0;
     }
-    tuneT += dt;
-    toastT += dt;
+    const bool big = !gDash.big.empty();  // MISSION PASSED has the middle to itself; small news waits
+    if (!big) {
+      tuneT += dt;
+      toastT += dt;
+    }
     // timer, counter, meter
     {
       struct Chip {
@@ -72812,9 +73879,10 @@ struct Hud {
       std::vector<Chip> c;
       std::string tm = gDash.timer >= 0 ? fmt("%d:%02d", (int)ceilf(gDash.timer) / 60, (int)ceilf(gDash.timer) % 60) : "",
                   ct = gDash.countMax > 0 ? fmt("%d/%d", gDash.count, gDash.countMax) : fmt("%d", gDash.count);
-      if (!tm.empty()) c.push_back({0, digitW(FN_STEN, 31) * 3 + ink.width(FN_STEN, 31, ":") + (gDash.timer > 599 ? digitW(FN_STEN, 31) : 0) + 26});
-      if (!gDash.countName.empty()) c.push_back({1, ink.width(FN_CAPS, 14, gDash.countName) + 10 + ink.width(FN_STEN, 25, ct) + 28});
-      if (gDash.meter >= 0) c.push_back({2, std::max(130.f, ink.width(FN_CAPS, 12.5f, gDash.meterName)) + 28});
+      const bool room_ = !(big && narrow());
+      if (!tm.empty() && room_) c.push_back({0, digitW(FN_STEN, 31) * 3 + ink.width(FN_STEN, 31, ":") + (gDash.timer > 599 ? digitW(FN_STEN, 31) : 0) + 26});
+      if (!gDash.countName.empty() && room_) c.push_back({1, ink.width(FN_CAPS, 14, gDash.countName) + 10 + ink.width(FN_STEN, 25, ct) + 28});
+      if (gDash.meter >= 0 && room_) c.push_back({2, std::max(130.f, ink.width(FN_CAPS, 12.5f, gDash.meterName)) + 28});
       const float room = std::max(ink.W - 2 * 362, ink.W * .86f);
       size_t i = 0;
       while (i < c.size()) {
@@ -72844,7 +73912,7 @@ struct Hud {
         y += 46;
       }
     }
-    if (tuneT < 4 && !station.empty()) {
+    if (!big && tuneT < 4 && !station.empty() && fits(y, 50)) {
       float a = sat(tuneT * 5) * sat((4 - tuneT) * 2), w = std::max(ink.width(FN_MARK, 23, station), ink.width(FN_BODY, 15, song)) + 66,
             h = song.empty() ? 36.f : 50.f;
       Ink::Dim d(ink, a);
@@ -72855,7 +73923,7 @@ struct Hud {
       take(X - w * .5f, y, w, h);
       y += h + 8;
     }
-    if (toastT < 1.6f) {
+    if (!big && toastT < 1.6f && fits(y, 30)) {
       float a = sat(toastT * 9) * sat((1.6f - toastT) * 4), w = ink.width(FN_CAPS, 15, toast, .06f) + 56;
       Ink::Dim d(ink, a);
       Fx f;
@@ -72885,6 +73953,44 @@ struct Hud {
       take(X - 110, y - 18, 220, 36);
       y += 24;
     }
+    return big ? y : place(s, dt, sandbox(y));
+  }
+  bool narrow() const { return ink.W < 860; }
+  float leftY = 0;       // where the left column ended a frame ago
+  float footY = 1e9f;    // and where the words at the foot began
+  bool fits(float y, float h) const { return y + h < footY - 6; }  // on a small screen the less important waits for room
+  // The drift counter, then whatever news there is, one piece at a time.
+  float sandbox(float y) {
+    const float X = ink.W * .5f, room = ink.W - 28;
+    gSand.wordsWait = !gDash.big.empty() || (sk8.bannerT < 2.1f && !sk8.banner.empty()) || !fits(y + (gSand.driftHold > 0 ? 50 : 0), 58);
+    if (gSand.driftPts >= 40.f && gSand.driftHold > 0.f && hero.mode == PM_CAR && fits(y, 42)) {
+      const std::string l = fmt("HAJWALA  %s", commas((long)gSand.driftPts).c_str()), m = fmt("x%d", gSand.driftMult);
+      const float wl = ink.width(FN_STEN, 25, l), w = std::max(wl + 14 + ink.width(FN_STEN, 25, m) + 36, 236.f), x = X - w * .5f;
+      ink.plate(x, y, w, 42, .84f, 8);
+      ink.text(FN_STEN, 25, x + 18, y + 18, C(0xffffff), l);
+      ink.text(FN_STEN, 25, x + w - 18, y + 18, C(Ink::CAB), m, 1);
+      ink.box(x + 12, y + 34, w - 24, 4, 2, C(0xffffff, .16f));
+      const float q = sat(gSand.driftHold / 1.6f);
+      if (q > .02f) ink.box(x + 12, y + 34, (w - 24) * q, 4, 2, C(q < .35f ? Ink::STOP : Ink::CAB));
+      take(x, y, w, 42);
+      y += 50;
+    }
+    if (!gSand.words.empty() && !gSand.wordsWait) {
+      const auto &n = gSand.words.front();
+      const float a = sat(n.t * 4) * sat(n.age * 9), pop = 1 + .10f * (1 - sat(n.age * 6));
+      float z = 25, z2 = 15.5f, w = ink.width(FN_STEN, z, n.title), w2 = ink.width(FN_BODY, z2, n.sub);
+      if (w > room - 40) z *= (room - 40) / w;
+      if (w2 > room - 40) z2 *= (room - 40) / w2;
+      w = std::min(std::max(w, w2), room - 40) + 40;
+      const float h = n.sub.empty() ? 40.f : 58.f;
+      Ink::Dim d(ink, a);
+      ink.plate(X - w * .5f, y, w, h, .86f, 8);
+      ink.box(X - w * .5f, y + 6, 3.5f, h - 12, 1.7f, C(n.col));
+      ink.text(FN_STEN, z * pop, X, y + 20, C(n.col), n.title, 0);
+      if (!n.sub.empty()) ink.text(FN_BODY, z2, X, y + 42, C(Ink::PAPER), n.sub, 0);
+      take(X - w * .5f, y, w, h);
+      y += h + 8;
+    }
     return y;
   }
   void title(float dt) {  // MISSION PASSED / $500
@@ -72900,7 +74006,7 @@ struct Hud {
       gDash.bigT = 0;
       return;
     }
-    const float X = ink.W * .5f, y = ink.H * .37f, room = ink.W * .82f;
+    const float X = ink.W * .5f, y = std::max(ink.H * .37f, narrow() ? std::max(leftY, cornerY + 122 * dialA) + 70 : 0.f), room = ink.W * .82f;
     float z = 86, w = ink.width(FN_STEN, z, b.a);
     if (w > room) {
       z *= room / w;
@@ -72925,6 +74031,11 @@ struct Hud {
     }
     take(X - w * .5f, y - 60, w, 170);
   }
+  float footRoom() const {  // how wide words at the foot of the screen may be
+    const float side = std::max(gCover[2], gCover[3]) * ink.W + 14;
+    if (gWasmTouchUi && !narrow()) return std::max(ink.W - 2 * side, 320.f);
+    return std::max(ink.W - 2 * 240, ink.W * .88f);
+  }
   float talk(float yb, float dt) {  // subtitles, from yb upwards; returns the height
     if (gDash.line.empty()) {
       gDash.lineT = 0;
@@ -72938,7 +74049,7 @@ struct Hud {
       gDash.lineT = 0;
       return 0;
     }
-    const float X = ink.W * .5f, z = ink.W < 500 ? 19.f : 22.f, room = std::min(std::max(ink.W - 2 * 240, ink.W * .88f), 760.f), ww = l.who.empty() ? 0 : ink.width(FN_CAPS, z * .92f, l.who + ":") + 9;
+    const float X = ink.W * .5f, z = ink.W < 620 ? 20.f : 22.f, room = std::min(footRoom(), 760.f), ww = l.who.empty() ? 0 : ink.width(FN_CAPS, z * .92f, l.who + ":") + 9;
     auto v = ink.even(FN_BODY, z, l.text, room - ww);
     if (v.empty()) return 0;
     float h = v.size() * 27.f + 8, wide = 0;
@@ -73155,13 +74266,17 @@ struct Hud {
     float yc;
     {
       Ink::Dim calm(ink, 1 - helpA);
-      place(s, dt);
       yc = topCentre(s, dt);
+      if (!gDash.big.empty() && !gWasmTouchUi) place(s, dt, yc);
     }
     // left column. Advice waits while a big title needs the room
     {
 #ifdef __EMSCRIPTEN__
-      float y0 = gWasmTouchUi ? (ink.W < 620 ? 142.f : (ink.H < 440 ? 98.f : 120.f)) : 24.f;
+      float y0 = gWasmTouchUi ? 24 + 108 + 14.f : 24.f;  // under the small round map
+      if (gWasmTouchUi && ink.W < 620) {                 // upright: under the map, the purse and the dial
+        y0 = gCover[0] * ink.H + 10 + 80;
+        y0 = std::max(y0, cornerY) + 8;  // beside the dial
+      }
 #else
       float y0 = 24.f;
 #endif
@@ -73194,17 +74309,18 @@ struct Hud {
       promptT = damp(promptT, show ? 1.f : 0.f, 10, dt);
       if (promptT > .02f) {
         const char *m = k.last.bail ? "Watch the slam" : "Watch it again";
-        float x = 28 - 40 * (1 - promptT), w = 58 + ink.width(FN_BODY, 18, m);
+        float x = 28 - 40 * (1 - promptT), kw = ink.keyW("Z", 15), w = 34 + kw + ink.width(FN_BODY, 18, m);
         Ink::Dim d(ink, promptT);
         ink.plate(x, y, w, 34, .80f, 8);
         ink.key(x + 12, y + 17, "Z", 15, fmodf(t, 1.f) < .5f ? Ink::PAPER : Ink::CAB);
-        ink.text(FN_BODY, 18, x + 46, y + 17.5f, C(0xffffff), m);
+        ink.text(FN_BODY, 18, x + 21 + kw, y + 17.5f, C(0xffffff), m);
         take(x, y, w, 34);
         y += 43;
       }
-      notes(k, y + 2);
+      y = notes(k, y + 2);
+      leftY = damp(leftY, y > y0 + 3 ? y : narrow() ? y0 - 4 : 0.f, 14, dt);
     }
-    // Live Hajwala Drift Combo pill, Saher strobe flash, Slow-Mo border & Sandbox Banners
+    // the speed camera's flash, and the frame of slow motion
     if (gSand.saherFlash > .01f) {
       ink.box(0, 0, ink.W, ink.H, 0, C(0xffffff, sat(gSand.saherFlash) * .62f));
     }
@@ -73212,26 +74328,10 @@ struct Hud {
       ink.box(0, 0, ink.W, 4, 0, C(0xf6c94c, .85f));
       ink.box(0, ink.H - 4, ink.W, 4, 0, C(0xf6c94c, .85f));
     }
-    if (gSand.driftPts >= 40.f && gSand.driftHold > 0.f && hero.mode == PM_CAR) {
-      const float cx = ink.W * .5f, cy = ink.H < 440 ? 96.f : 116.f;
-      std::string lbl = fmt("HAJWALA DRIFT  %s  x%d", commas((long)gSand.driftPts).c_str(), gSand.driftMult);
-      float w = ink.width(FN_STEN, 24, lbl) + 36;
-      ink.plate(cx - w * .5f, cy - 18, w, 38, .86f, 10);
-      ink.box(cx - w * .5f + 4, cy + 14, (w - 8) * sat(gSand.driftHold / 1.6f), 4, 2, C(0xfbb51c));
-      ink.text(FN_STEN, 24, cx, cy - 1, C(0xfbb51c), lbl, 0, ol(2.2f, Ink::NIGHT, 1));
-    }
-    if (gSand.bannerT > .01f && !gSand.bannerTitle.empty()) {
-      const float cx = ink.W * .5f, cy = ink.H < 440 ? 138.f : 162.f;
-      float a = sat(gSand.bannerT * 4.f);
-      Ink::Dim d(ink, a);
-      float w = std::max(ink.width(FN_STEN, 24, gSand.bannerTitle), ink.width(FN_BODY, 15, gSand.bannerSub)) + 44;
-      ink.plate(cx - w * .5f, cy - 22, w, gSand.bannerSub.empty() ? 38 : 50, .88f, 10);
-      ink.text(FN_STEN, 24, cx, cy - 4, C(gSand.bannerCol), gSand.bannerTitle, 0, ol(2.2f, Ink::NIGHT, 1));
-      if (!gSand.bannerSub.empty()) ink.text(FN_BODY, 15, cx, cy + 16, C(Ink::PAPER), gSand.bannerSub, 0);
-    }
     // from the foot of the screen upwards
 #ifdef __EMSCRIPTEN__
-    float yb = (gWasmTouchUi && ink.W < 640) ? H - 210.f : H - 14.f;
+    float yb = H - 14.f;
+    if (gWasmTouchUi) yb = narrow() ? H - gCover[1] * H - 12 : H - 14 - 132 * dialA;  // upright: over the buttons. On its side: between them, over the dial
     bool strips = !gWasmTouchUi && (playT < 240 || modeT < 20 || stillT > 6) && !over;
 #else
     float yb = H - 14;
@@ -73259,6 +74359,7 @@ struct Hud {
     {
       Ink::Dim calm(ink, 1 - helpA);
       yb -= talk(yb, dt);
+      footY = yb;
       int nv = missions.pull >= 0 && missions.reach(missions.pull) ? missions.pull : player.nearVeh;
       bool ride = nv >= 0 && nv < VEH_MAX && cars.v[nv].on && (s.mode == PM_FOOT || s.mode == PM_BOARD || s.mode == PM_SWIM) && !over;
       if (ride) {
@@ -73269,10 +74370,10 @@ struct Hud {
       if (rideA > .02f) {
         Ink::Dim d(ink, rideA);
         std::string m = std::string(stealing ? "Steal the " : "Take the ") + rideName;
-        float w = ink.width(FN_BODY, 19, m) + 58;
+        const float kw = ink.keyW("F", 15.5f), w = ink.width(FN_BODY, 19, m) + 33 + kw;
         ink.plate(X - w * .5f, yb - 36, w, 34, .82f, 8);
         ink.key(X - w * .5f + 12, yb - 19, "F", 15.5f, Ink::CAB);
-        ink.text(FN_BODY, 19, X - w * .5f + 46, yb - 18.5f, C(0xffffff), m);
+        ink.text(FN_BODY, 19, X - w * .5f + 20 + kw, yb - 18.5f, C(0xffffff), m);
         take(X - w * .5f, yb - 36, w, 34);
         yb -= 42 * rideA;
       }
@@ -73641,7 +74742,9 @@ struct Chart {
     for (float x : {BR_TOWER_E, BR_TOWER_W})
       for (float s : {-1.f, 1.f}) rect(x - 5, BR_Z + s * 15 - 4, x + 5, BR_Z + s * 15 + 4, C(0xb0563a));
     // Al-Tahlia Saudi Drift District & East River Causeways on the City Map and Minimap
-    rect(TAHLIA_X0, TAHLIA_Z0, TAHLIA_X1, TAHLIA_Z1, C(0x887454));
+    rect(TAHLIA_X0, TAHLIA_Z0, TAHLIA_X1, TAHLIA_Z1, C(0x56545c));
+    for (const RBlock &b : riyadh())
+      rect(b.x0, b.z0, b.x1, b.z1, C(b.kind == RBlock::GARDEN ? 0x5f8f4a : b.kind == RBlock::SHORE ? 0x86a866 : b.kind == RBlock::TOWER ? 0x9c8cd8 : b.main ? 0xd8b88c : 0xc2a888));
     rect(2538, CAUSE_Z0 - 18, 2582, CAUSE_Z1 + 18, C(0x6d6860));
     rect(TAHLIA_X0, 140, 3238, 180, C(0x6d6860));
     rect(TAHLIA_X0, CAUSE_Z0 - 18, 3238, CAUSE_Z0 + 18, C(0x6d6860));
@@ -73656,7 +74759,7 @@ struct Chart {
       disc(2560, rz, 15, C(GREEN));
       disc(2560, rz, 7.5f, C(0x289098));
     }
-    rect(2337, -408, 2453, -272, C(0xbfa064));
+    rect(2380, -376, 2424, -300, C(0x6a5cb8));
     for (float cz : {CAUSE_Z0, CAUSE_Z1}) {
       band({{SHORE_E - 6, cz}, {TAHLIA_X0 + 6, cz}}, CAUSE_HW + 2.5f, 2.2f, C(0x242028));
       band({{SHORE_E - 6, cz}, {TAHLIA_X0 + 6, cz}}, CAUSE_HW, 1.4f, C(0xd9be8a));
@@ -74282,28 +75385,33 @@ struct Chart {
     Ink::Fx sh;
     sh.ol = 1.6f;
     ink.text(FN_BODY, 17, 36, 92, Ink::C(Ink::PAPER), here, -1, sh);
-    ink.plate(lx, ly, lw, lh, .84f);
-    ink.text(FN_STEN, 19, lx + 16, ly + 22, Ink::C(Ink::CAB), "LEGEND", -1);
-    ink.checkRow(lx + 16, ly + 37, lw - 32, 3.4f, .8f);
-    float yy = ly + 62;
-    ink.icon(IC_ARROW, lx + 27, yy, 18, Ink::C(Ink::CAB));
-    ink.text(FN_BODY, 15.5f, lx + 48, yy, Ink::C(Ink::PAPER), "You");
-    for (size_t i = 0; i < leg.size(); i++) {
-      yy += 23;
-      blip(lx + 27, yy, {{0, 0, 0}, lc[i], leg[i].first, false, nullptr}, t, 15);
-      ink.text(FN_BODY, 15.5f, lx + 48, yy, Ink::C(Ink::PAPER), leg[i].second);
+    if (ink.W >= 620) {  // on a phone held upright the map needs the room more than its legend does
+      ink.plate(lx, ly, lw, lh, .84f);
+      ink.text(FN_STEN, 19, lx + 16, ly + 22, Ink::C(Ink::CAB), "LEGEND", -1);
+      ink.checkRow(lx + 16, ly + 37, lw - 32, 3.4f, .8f);
+      float yy = ly + 62;
+      ink.icon(IC_ARROW, lx + 27, yy, 18, Ink::C(Ink::CAB));
+      ink.text(FN_BODY, 15.5f, lx + 48, yy, Ink::C(Ink::PAPER), "You");
+      for (size_t i = 0; i < leg.size(); i++) {
+        yy += 23;
+        blip(lx + 27, yy, {{0, 0, 0}, lc[i], leg[i].first, false, nullptr}, t, 15);
+        ink.text(FN_BODY, 15.5f, lx + 48, yy, Ink::C(Ink::PAPER), leg[i].second);
+      }
     }
     float x = 28, y = H - 27;
     struct K {
       const char *k, *d;
     };
-    for (auto &e :
-         {K{"W A S D", "Move"}, K{"Q E", "Zoom"}, K{"ENTER", gDash.pinOn && len(eye.to({gDash.pin.x, gDash.pin.z}) - cur) < 16 ? "Remove pin" : "Set a pin"},
-          K{"R", "Find me"}, K{"M", "Back"}}) {
-      x += ink.keys(x, y, e.k, 13) + 8;
-      ink.text(FN_BODY, 16, x, y, Ink::C(Ink::PAPER), e.d);
-      x += ink.width(FN_BODY, 16, e.d) + 24;
-    }
+#ifdef __EMSCRIPTEN__
+    if (!gWasmTouchUi)  // on a phone the page has buttons for all of this
+#endif
+      for (auto &e :
+           {K{"W A S D", "Move"}, K{"Q E", "Zoom"}, K{"ENTER", gDash.pinOn && len(eye.to({gDash.pin.x, gDash.pin.z}) - cur) < 16 ? "Remove pin" : "Set a pin"},
+            K{"R", "Find me"}, K{"M", "Back"}}) {
+        x += ink.keys(x, y, e.k, 13) + 8;
+        ink.text(FN_BODY, 16, x, y, Ink::C(Ink::PAPER), e.d);
+        x += ink.width(FN_BODY, 16, e.d) + 24;
+      }
     {
       float m = 200 * k > 170 ? 91.44f : 182.88f, L = m * k;
       x = W_ - 30 - L;
@@ -74345,6 +75453,7 @@ struct SaveData {
   double secs = 0, way[4] = {};
   bool gone = false, asked = false, pinned = false;  // gone: the Vesper at the barricade has been taken; asked: Murray has rung about his cars
   bool music = true, shake = true, invert = false, mute = false;
+  int kinds = 0;  // how many kinds of vehicle there were when it was written; 0 in files from before the Ittifaq
   int gain = 2, sky = 0, view[2] = {}, quality = 2, tonemap = 0, mblur = 1;  // the options, which outlive a game. mute: car radios stay off; view: the cameras
   bool begun() const { return jobs || secs >= 1; }
   // Every line of the file: written, read and compared through this one list, what matters most first.
@@ -74353,6 +75462,7 @@ struct SaveData {
     v.set("jobs", jobs, DEF_N);
     v.num("cash", cash, 0, 999999999);
     v.num("seconds", secs, 0, 1e9);
+    v.num("kinds", kinds, 0, 99);
     v.cars("rides", rides);
     v.num("ride", pick, 0, 31);
     v.num("murray", bought, 0, STOCK_N);
@@ -74395,10 +75505,15 @@ struct SaveData {
     v.num("tonemap", tonemap, 0, 1);
     v.num("mblur", mblur, 0, 2);
     v.num("radio_off", mute, 0, 1);
-    v.row("camera", view, 2, 0, 2);
+    v.row("camera", view, 2, 0, 3);
   }
   // What fits by itself but not together.
   void mend() {
+    if (kinds < 16) {  // written before the Ittifaq came between the bus and the two-wheelers
+      for (auto &q : rides) q.first += q.first >= VK_ITTIFAQ;
+      list = (list & ((1ull << VK_ITTIFAQ) - 1)) | (list >> VK_ITTIFAQ << (VK_ITTIFAQ + 1));
+      kinds = VK_N;
+    }
     guns |= 1;
     for (int i = 0; i < WP_N; i++)
       if (!(guns >> i & 1)) ammo[i] = 0;
@@ -75102,6 +76217,9 @@ struct Front {
   // ---- how it looks ----
   static vec4 C(unsigned h, float a = 1) { return Ink::C(h, a); }
   static void foot(const std::vector<KeyRow> &r) {
+#ifdef __EMSCRIPTEN__
+    if (gWasmTouchUi) return;  // no keys to name on a phone
+#endif
     float x = 60, y = ink.H - 36;
     for (auto &e : r) {
       x += ink.keys(x, y, e.k, 13) + 8;
@@ -75432,7 +76550,7 @@ struct Front {
 #ifdef __EMSCRIPTEN__
       if (gWasmTouchUi) {
         const float rr = (ink.H < 440 || ink.W < 640) ? 38.f : 48.f;
-        const float cx = 14.f + rr, ry = (ink.W < 620 ? 58.f : 14.f) + rr;
+        const float cx = 14.f + rr, ry = (ink.W < 620 ? gCover[0] * ink.H + 10 : 14.f) + rr;
         hud.take(10, ry - rr - 4, rr * 2 + 10, rr * 2 + 10);
         Ink::Dim d(ink, (hero.dead || hero.busted ? sat(1 - hero.deadT * 2.5f) : 1.f) * (1 - hud.sceneA));
         chart.radar(s, v, dt, cx, ry, rr, ink.dim);
@@ -75523,6 +76641,7 @@ SaveData Saves::take() const {
     d.guns |= (uint64_t)hero.has[i] << i;
     d.ammo[i] = hero.ammo[i];
   }
+  d.kinds = VK_N;
   d.rides = M.owns;
   d.pick = (int)M.pick;
   d.bought = M.bought;
@@ -75706,7 +76825,7 @@ struct SandboxRunner {
       unsigned col;
     };
     static const RideSpec fleet[] = {
-        {VK_SEDAN, {2546, .2f, 232}, -PI / 2, 0xf4f2ea},     {VK_SPORT, {2574, .2f, 232}, -PI / 2, 0xe8b52c},
+        {VK_ITTIFAQ, {2552, .2f, 236}, -PI / 2, 0xf2f2ee},   {VK_SPORT, {2574, .2f, 232}, -PI / 2, 0xe8b52c},
         {VK_SUV, {2546, .2f, 250}, -PI / 2, 0xeee8da},       {VK_MUSCLE, {2574, .2f, 250}, -PI / 2, 0xc8ccd2},
         {VK_SPORTBIKE, {2560, .2f, 266}, -PI / 2, 0xf4f4f0}, {VK_SPORT, {2820, .2f, -340}, 0, 0x1a1c22},
     };
@@ -75728,7 +76847,11 @@ struct SandboxRunner {
   }
   void step(float dt) {
     gSand.saherFlash = std::max(0.f, gSand.saherFlash - dt * 1.9f);
-    gSand.bannerT = std::max(0.f, gSand.bannerT - dt);
+    if (!gSand.words.empty() && !gSand.wordsWait) {
+      auto &w = gSand.words.front();
+      w.age += dt;
+      if ((w.t -= dt) <= 0) gSand.words.pop_front();
+    }
     gSand.nearMissCd = std::max(0.f, gSand.nearMissCd - dt);
     if (!gSand.nitroOn) gSand.nitro = std::min(1.f, gSand.nitro + dt * .075f);
     if (gSand.slowMo) {
@@ -76211,7 +77334,8 @@ struct Game {
       if (mode != REPLAY) wantRep = 1.8f;
     } else if (cam_ && mode == PLAY) {
       cam.mode = (cam.mode + 1) % 3;
-      mcam.mode = (mcam.mode + 1) % 3;
+      const bool eyes = hero.mode == PM_CAR && hero.veh >= 0 && ModeCam::cockpit(cars.v[hero.veh].kind);
+      mcam.mode = (mcam.mode + 1) % (eyes ? 4 : 3);
     }
     if (mode == PLAY && wantRep > 0) {
       wantRep -= dt;
@@ -76709,10 +77833,10 @@ EMSCRIPTEN_KEEPALIVE void wasm_teleport(int spot) {
 }
 EMSCRIPTEN_KEEPALIVE void wasm_spawn_ride(int preset) {
   if (!WasmApp::ready) return;
-  static const int kinds[] = {VK_SEDAN, VK_SPORT, VK_SUV, VK_MUSCLE, VK_SPORTBIKE};
-  static const unsigned cols[] = {0xf4f2ea, 0xe8b52c, 0xeee8da, 0xc8ccd2, 0xf6f6f2};
-  static const char *names[] = {"PEARL DRIFT V8", "RIYADH VESPER GT", "DESERT PEARL 4X4", "BANDIT 427 MUSCLE", "SHURIKEN 900R"};
-  int k = std::max(0, std::min(4, preset));
+  static const int kinds[] = {VK_SEDAN, VK_SPORT, VK_SUV, VK_MUSCLE, VK_SPORTBIKE, VK_ITTIFAQ};
+  static const unsigned cols[] = {0xf4f2ea, 0xe8b52c, 0xeee8da, 0xc8ccd2, 0xf6f6f2, 0xf2f2ee};
+  static const char *names[] = {"PEARL DRIFT V8", "RIYADH VESPER GT", "DESERT PEARL 4X4", "BANDIT 427 MUSCLE", "SHURIKEN 900R", "ITTIFAQ V6"};
+  int k = std::max(0, std::min(5, preset));
   vec3 fwd = yawDir(hero.yaw);
   vec3 pos = hero.p + fwd * 5.2f + vec3{0, .35f, 0};
   pos.y = W.ground(pos.x, pos.z, pos.y + 2.5f).y + .35f;
@@ -76754,6 +77878,10 @@ EMSCRIPTEN_KEEPALIVE void wasm_toggle_slowmo() {
   gSand.slowMo = !gSand.slowMo;
   snd.play(SX_TAPE, .6f, 0, gSand.slowMo ? .72f : 1.32f);
   gSand.announce(gSand.slowMo ? "SLOW-MO ON" : "SLOW-MO OFF", gSand.slowMo ? "CINEMATIC BULLET-TIME" : "FULL SPEED", 0xf6c94c, 1.5f);
+}
+EMSCRIPTEN_KEEPALIVE void wasm_save() {  // the page is being hidden or closed
+  // as in quit(): a new game that has hardly begun leaves the old one alone
+  if (WasmApp::ready && saves.on && !saves.off && (saves.ours || saves.take().secs > 60)) saves.put(false);
 }
 EMSCRIPTEN_KEEPALIVE void wasm_award_cash(int amt) {
   if (!WasmApp::ready || amt <= 0) return;
@@ -76799,6 +77927,10 @@ EMSCRIPTEN_KEEPALIVE void wasm_set_quality(int q) {
 EMSCRIPTEN_KEEPALIVE void wasm_toggle_mute() { ears.mute = !ears.mute; }
 EMSCRIPTEN_KEEPALIVE void wasm_set_mobile(int m) { WasmApp::isMobile = m != 0; }
 EMSCRIPTEN_KEEPALIVE void wasm_set_touch_ui(int on) { gWasmTouchUi = on != 0; }
+EMSCRIPTEN_KEEPALIVE void wasm_set_cover(float top, float foot, float left, float right) {
+  const float c[4] = {top, foot, left, right};
+  for (int i = 0; i < 4; i++) gCover[i] = clampf(c[i], 0, .6f);
+}
 EMSCRIPTEN_KEEPALIVE void wasm_release_all() { WasmApp::clearAllInput(); }
 }
 

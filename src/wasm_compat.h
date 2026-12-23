@@ -523,7 +523,7 @@ EM_JS(char *, js_save_read, (), {
   try {
     var s = localStorage.getItem('gridlock02_save_v1');
     if (!s) return 0;
-    var n = lengthBytesUTF8(s) + 1;
+    var n = s.length * 4 + 1;  // enough for any UTF-8; lengthBytesUTF8 is left out of some builds
     var p = _malloc(n);
     stringToUTF8(s, p, n);
     return p;

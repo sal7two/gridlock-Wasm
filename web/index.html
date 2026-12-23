@@ -286,6 +286,19 @@
       opacity: 0.35;
     }
 
+    /* On the title only sound and the daily list matter, clear of the logo; the map has a bar of its own */
+    #stage.is-title #top-rail {
+      left: auto;
+      right: calc(10px + var(--safe-right));
+      transform: none;
+    }
+    #stage.is-title #btn-pause,
+    #stage.is-title #btn-map,
+    #stage.is-title #btn-pad,
+    #stage.is-title #btn-more {
+      display: none;
+    }
+    #stage.is-map #top-rail,
     #stage.is-locked #top-rail {
       opacity: 0;
       visibility: hidden;
@@ -929,6 +942,7 @@
       <div>
         <p class="tool-group-title">Call Ride (Ahead)</p>
         <div class="tool-row">
+          <button type="button" class="rail-btn" data-ride="5">Ittifaq V6</button>
           <button type="button" class="rail-btn" data-ride="0">Drift V8</button>
           <button type="button" class="rail-btn" data-ride="1">Supercar</button>
           <button type="button" class="rail-btn" data-ride="2">Desert 4x4</button>
@@ -2022,6 +2036,14 @@
         }
       });
 
+      // Keeps the last minute of play when the tab is closed or the phone switches app
+      function saveNow() {
+        if (engineReady && Module._wasm_save) Module._wasm_save();
+      }
+      window.addEventListener('pagehide', saveNow);
+      document.addEventListener('visibilitychange', function () {
+        if (document.hidden) saveNow();
+      });
       window.addEventListener('blur', function () {
         if (engineReady && Module._wasm_release_all) Module._wasm_release_all();
         releasePads();
@@ -2032,6 +2054,37 @@
       function showEl(el, visible) {
         el.classList.toggle('is-hidden', !visible);
         if (!visible && padReleases.has(el)) padReleases.get(el)();
+      }
+
+      // Tells the game which parts of the picture this page's bar and buttons cover, so its own words stay clear of them
+      let coverSent = '';
+      function sendCover() {
+        if (!engineReady || !Module._wasm_set_cover) return;
+        const box = stage.getBoundingClientRect();
+        if (!box.width || !box.height) return;
+        const rect = function (el) {
+          if (!el || !el.offsetParent || getComputedStyle(el).visibility === 'hidden') return null;
+          const r = el.getBoundingClientRect();
+          return r.width && r.height ? r : null;
+        };
+        const top = rect(topRail);
+        let left = null;
+        let right = null;
+        if (rect(touchLayer)) {
+          left = rect(document.getElementById('stick-zone'));
+          right = rect(document.getElementById('action-zone'));
+        }
+        const foot = Math.max(left ? box.bottom - left.top : 0, right ? box.bottom - right.top : 0);
+        const v = [
+          top ? (top.bottom - box.top) / box.height : 0,
+          foot / box.height,
+          left ? (left.right - box.left) / box.width : 0,
+          right ? (box.right - right.left) / box.width : 0
+        ];
+        const key = v.map(function (n) { return n.toFixed(3); }).join();
+        if (key === coverSent) return;
+        coverSent = key;
+        Module._wasm_set_cover(v[0], v[1], v[2], v[3]);
       }
 
       function refreshOverlayVisibility() {
@@ -2069,6 +2122,8 @@
         currentGameMode = gMode;
         currentHeroMode = hMode;
         currentInChart = inChart;
+        stage.classList.toggle('is-title', gMode === 0);
+        stage.classList.toggle('is-map', inChart);
         audioMuted = isMuted;
         updateAudioButton();
         btnSlowmo.setAttribute('aria-pressed', currentSlowMo ? 'true' : 'false');
@@ -2138,13 +2193,14 @@
           updateIdle();
         }, 70);
         window.setInterval(updateDailyFromEngine, 850);
+        window.setInterval(sendCover, 250);
       }
 
       // Emscripten Module configuration
       window.Module = {
         canvas: canvas,
         locateFile: function (path) {
-          return path + '?v=7';
+          return path + '?v=8';
         },
         setStatus: function (text) {
           if (!text || engineReady) return;
@@ -2179,6 +2235,6 @@
       });
     })();
   </script>
-  <script async src="gridlock.js?v=7"></script>
+  <script async src="gridlock.js?v=8"></script>
 </body>
 </html>

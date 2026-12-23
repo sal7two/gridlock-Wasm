@@ -12,7 +12,9 @@ The original game is from Bijan Bowen’s Claude Opus 5.6 test: [OminousIndustri
 ## What this fork adds
 
 - **Browser version:** WebAssembly and WebGL2, with touch controls. It installs as an app and works offline.
-- **Al-Tahlia, a Riyadh-inspired drift district** across the East River: the Riyadh Driftway, Al-Tahlia Blvd, palm-fountain roundabouts, the Al-Mamlaka sky-bridge tower and the Hajwala Arena.
+- **Al-Tahlia, a Riyadh-inspired drift district** across the East River: the Riyadh Driftway, Al-Tahlia Blvd, palm-lined roundabouts, café terraces, small parks, the Al-Mamlaka sky-bridge tower and the Hajwala Arena.
+- **The Ittifaq V6**, a front-drive family saloon built for hajwala: brake hard with the wheel turned to spin it, or use the handbrake to swing it from side to side.
+- **A view from the driver’s seat** in the Ittifaq V6 and the Vesper GT (press C until it comes up).
 - **Drift scoring**, nitro, Saher speed cameras and golden supply crates.
 - **Eight weapons:** fists, bat, pistol, SMG, shotgun, RPG, pulse cannon and bouncing grenades.
 - **Daily contracts**, fast travel, call a ride, slow motion, and time-of-day and weather presets.

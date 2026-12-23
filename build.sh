@@ -14,7 +14,7 @@ build_wasm() {
     -sALLOW_MEMORY_GROWTH=1 \
     -sINITIAL_MEMORY=268435456 \
     -sSTACK_SIZE=8388608 \
-    -sEXPORTED_FUNCTIONS="['_main','_malloc','_free','_wasm_key','_wasm_stick','_wasm_look','_wasm_pointer','_wasm_wheel','_wasm_resize','_wasm_state','_wasm_audio_pull','_wasm_set_quality','_wasm_toggle_mute','_wasm_set_mobile','_wasm_set_touch_ui','_wasm_release_all','_wasm_select_weapon','_wasm_teleport','_wasm_spawn_ride','_wasm_set_vibe','_wasm_toggle_slowmo','_wasm_award_cash','_wasm_refill_ammo','_wasm_get_stat']" \
+    -sEXPORTED_FUNCTIONS="['_main','_malloc','_free','_wasm_key','_wasm_stick','_wasm_look','_wasm_pointer','_wasm_wheel','_wasm_resize','_wasm_state','_wasm_audio_pull','_wasm_set_quality','_wasm_toggle_mute','_wasm_set_mobile','_wasm_set_touch_ui','_wasm_set_cover','_wasm_save','_wasm_release_all','_wasm_select_weapon','_wasm_teleport','_wasm_spawn_ride','_wasm_set_vibe','_wasm_toggle_slowmo','_wasm_award_cash','_wasm_refill_ammo','_wasm_get_stat']" \
     -sEXPORTED_RUNTIME_METHODS="['HEAPF32']" \
     -sENVIRONMENT=web \
     -Wno-deprecated-declarations
