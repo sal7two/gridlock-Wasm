@@ -2,12 +2,24 @@
 
 New York City, fall 2002. Skate through Hell’s Kitchen, take a cab through Midtown, cross the bridge into New Jersey, or head east over the causeways to the Al-Tahlia drift district. There are twelve jobs to play through and a whole city to explore between them.
 
+**[Play it in your browser](https://sal7two.github.io/gridlock-Wasm/)**, on a computer or a phone.
+
 <p align="center">
   <a href="hells-kitchen.jpg"><img src="hells-kitchen.jpg" width="49%" alt="Skating toward a block party in Hell’s Kitchen"></a>
   <a href="midtown.jpg"><img src="midtown.jpg" width="49%" alt="Driving a yellow cab through Midtown at dusk"></a>
+  <a href="al-tahlia.jpg"><img src="al-tahlia.jpg" width="49%" alt="A palm-lined roundabout in Al-Tahlia at dusk"></a>
+  <a href="drivers-seat.jpg"><img src="drivers-seat.jpg" width="49%" alt="Driving through Al-Tahlia from behind the wheel of the Ittifaq V6"></a>
 </p>
 
 The original game is from Bijan Bowen’s Claude Opus 5.6 test: [OminousIndustries/gridlock-02](https://github.com/OminousIndustries/gridlock-02). This fork runs it in the browser, on desktop and phones, and adds to the city. The whole game still lives in one file, [`src/gridlock.cpp`](src/gridlock.cpp), which generates the streets, vehicles, people, sound effects and music at startup.
+
+## Zero libraries, zero assets
+
+- **No third-party libraries.** No game engine, physics library, model loader or web framework: just the C++ standard library and what the platform provides (WebGL2 and Web Audio in the browser, Apple’s own frameworks on macOS). Emscripten compiles it for the web.
+- **No asset files.** There are no models, textures, sounds, music or fonts to download. The code builds all of the geometry, materials, animation, sound effects and music when the game starts, and draws its lettering with fonts already on your device.
+- The only image files here are the two app icons and the screenshots on this page.
+
+The game is one C++ file of about 78,000 lines. The browser version adds a small header, [`src/wasm_compat.h`](src/wasm_compat.h), and a plain HTML page for the touch controls.
 
 ## What this fork adds
 
@@ -22,7 +34,7 @@ The original game is from Bijan Bowen’s Claude Opus 5.6 test: [OminousIndustri
 
 ## Play it
 
-A compiled copy is in `web/`, so you only need Python 3:
+Play the [live version](https://sal7two.github.io/gridlock-Wasm/), or run your own. A compiled copy is in `web/`, so you only need Python 3:
 
 ```sh
 python3 web/serve.py
@@ -65,4 +77,4 @@ Press **G** to grab your skateboard, **W** to push and **Space** to ollie. Land 
 | Tab | Show all controls |
 | Esc | Pause |
 
-On macOS, progress is saved in `~/Library/Application Support/GRIDLOCK 02/save.txt`.
+In the browser, progress is saved on your own device. On macOS, it is saved in `~/Library/Application Support/GRIDLOCK 02/save.txt`.
