@@ -1,12 +1,12 @@
-const CACHE_NAME = 'gridlock-v8';
+const CACHE_NAME = 'gridlock-v9';
 const CORE_ASSETS = [
   './',
   './index.html',
   './manifest.json',
   './icon-192.png',
   './icon-512.png',
-  './gridlock.js?v=8',
-  './gridlock.wasm?v=8'
+  './gridlock.js?v=9',
+  './gridlock.wasm?v=9'
 ];
 
 self.addEventListener('install', (event) => {

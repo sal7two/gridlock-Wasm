@@ -904,7 +904,7 @@ float ns(vec2 p){return texture(uNoise,p).r;}
 
 float shadowTap(vec3 t,float c,float rad,float ang){
 #ifdef WEBGL2
-  float px=rad/2048.;
+  float px=rad/float(textureSize(uShadow,0).x);
   if(uShadowTaps<=6.5){
     float s=0.;
     s+=texture(uShadow,vec4(t.xy+vec2( .35, .85)*px,c,t.z));
@@ -920,7 +920,7 @@ float shadowTap(vec3 t,float c,float rad,float ang){
   for(int i=0;i<8;i++) s+=texture(uShadow,vec4(t.xy+P[i]*px,c,t.z));
   return s*.125;
 #else
-  int N=clamp(int(uShadowTaps+.5),4,16); float r=0., invN=1./float(N), px=rad/2048.;
+  int N=clamp(int(uShadowTaps+.5),4,16); float r=0., invN=1./float(N), px=rad/float(textureSize(uShadow,0).x);
   for(int i=0;i<N;i++){
     float fi=float(i), d=sqrt((fi+.5)*invN)*px, th=fi*2.39996323+ang;
     r+=texture(uShadow,vec4(t.xy+vec2(cos(th),sin(th))*d,c,t.z));
@@ -2698,7 +2698,8 @@ struct GfxConfig {
 };
 
 struct Renderer {
-  static const int SM = 2048, CASC = 4, GRID = 96, LMAX = 480, DMAX = 80;
+  static inline int SM = 2048;
+  static const int CASC = 4, GRID = 96, LMAX = 480, DMAX = 80;
   static constexpr float CELL = 7;  // shadow map size and cascades, light grid cells and their size in metres, lights and bent vehicles per frame
   GfxConfig gfx;
   Prog scene[FM_N], low[FM_N], depth, depthCut, sky, brdfP, envGen, envPref, part, rainP, linz, ssr, ssrMix, air, copy, meter, ao, blur, down, up, post, ui;
@@ -4460,20 +4461,35 @@ struct Paint {  // thin drawing helper around a CGContext, y up, pixels
   }
 };
 
+#ifndef __EMSCRIPTEN__
+static const int gLite = 0;  // how far to go easy on memory: only ever more than 0 in the browser of a phone
+#endif
 struct Atlas {  // pages of a texture array. A UV's page is the whole part of its u, so any mesh can use any page
   static const int N = 2048;
   static constexpr size_t BYTES = (size_t)N * N * 4;
   std::vector<uint8_t *> page;
   std::vector<CGContextRef> ctx;
   int cx = 4, cy = 4, rowH = 0;
-  void turn() {
 #ifdef __EMSCRIPTEN__
-    page.push_back((uint8_t *)calloc(1, BYTES));
+  static int size() { return gLite ? N / 2 : N; }  // how large a page really is; everything is painted and measured as if it were N
+  void seal() {                                    // a full page gives its canvas back at once: a phone cannot hold fifteen of them
+    if (ctx.empty() || !ctx.back()) return;
+    CGContextRelease(ctx.back());
+    ctx.back() = nullptr;
+  }
+#endif
+  void turn() {
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+#ifdef __EMSCRIPTEN__
+    seal();
+    const int S = size();
+    page.push_back((uint8_t *)calloc(1, (size_t)S * S * 4));
+    ctx.push_back(CGBitmapContextCreate(page.back(), S, S, 8, S * 4, cs, kCGImageAlphaPremultipliedLast));
+    if (S != N) CGContextScaleCTM(ctx.back(), (float)S / N, (float)S / N);
 #else
     page.push_back((uint8_t *)mmap(nullptr, BYTES, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0));
-#endif
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     ctx.push_back(CGBitmapContextCreate(page.back(), N, N, 8, N * 4, cs, kCGImageAlphaPremultipliedLast));
+#endif
     CGColorSpaceRelease(cs);
     cx = cy = 4;
     rowH = 0;
@@ -4502,6 +4518,10 @@ struct Atlas {  // pages of a texture array. A UV's page is the whole part of it
     return r;
   }
   void finish() {
+#ifdef __EMSCRIPTEN__
+    seal();
+    const int N = size();
+#endif
     glGenTextures(1, &R.atlas);
     glBindTexture(GL_TEXTURE_2D_ARRAY, R.atlas);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, 5);
@@ -4511,7 +4531,6 @@ struct Atlas {  // pages of a texture array. A UV's page is the whole part of it
     for (size_t k = 0; k < page.size(); k++) {
       uint8_t *px = page[k];
 #ifdef __EMSCRIPTEN__
-      wasmCgSync(ctx[k]);
       glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, (GLint)k, N, N, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
       std::vector<uint8_t> cur, nxt;
       const uint8_t *src = px;
@@ -4533,8 +4552,6 @@ struct Atlas {  // pages of a texture array. A UV's page is the whole part of it
         src = cur.data();
         sz = ns;
       }
-      ctx[k]->data = nullptr;
-      CGContextRelease(ctx[k]);
       free(px);
 #else
       for (size_t i = 0; i < BYTES; i += 4) {
@@ -29818,6 +29835,7 @@ struct Tile {
   float x0 = 0, x1 = 0, z0 = 0, z1 = 0;
   std::atomic<int> state{EMPTY};  // a, b: which block, street or cell of its kind
   GpuMesh mesh, glass, far;
+  bool backdrop = false;  // far is there, on a phone that keeps only the nearer ones
   Kit *kit = nullptr;
   Cooked cm, cg;
   int sol0 = 0, nsol = 0, rail0 = 0, nrail = 0, prop0 = 0, nprop = 0;
@@ -29869,7 +29887,8 @@ struct Slots {
 };
 
 struct World {
-  static constexpr float GC = 8, PAD = 1.3f, NEAR_R = 150, DROP_R = 230, SWAP = .7f;
+  static constexpr float GC = 8, PAD = 1.3f, SWAP = .7f;
+  float NEAR_R = 150, DROP_R = 230;
   static const int GX = 700, GZ = 340;  // collision cells; NEAR_R: tiles closer than this are built in full, and dropped beyond DROP_R; SWAP: seconds in which
                                         // one look melts into the other
   std::vector<Solid> sol;
@@ -30381,6 +30400,7 @@ struct World {
     workers = 1;
   }
   bool initFarBatch(int &cursor, int count) {
+    if (gLite > 1) return true;  // see scenery()
     const int n = (int)tile.size(), end = std::min(n, cursor + count);
     for (int i = cursor; i < end; i++) {
       Kit k;
@@ -30440,8 +30460,32 @@ struct World {
 #endif
   }
   // Keeps the right tiles loaded around p; v lets it look ahead. Call once per frame. With block set it finishes everything in range before returning.
+#ifdef __EMSCRIPTEN__
+  // The simple shapes that stand for tiles far away take 160 MB for the whole map. Where that is too much, only those around p are kept.
+  void scenery(vec3 p, bool block) {
+    static const float R0 = 800, R1 = 950;
+    std::vector<std::pair<float, Tile *>> want;
+    for (auto &t : tile) {
+      const float d = t->dist(p);
+      if (d < R0 && !t->backdrop) want.push_back({d, t.get()});
+      if (d > R1 && t->backdrop && t->state != Tile::LIVE) {
+        t->far.free();
+        t->backdrop = false;
+      }
+    }
+    std::sort(want.begin(), want.end());
+    for (size_t i = 0; i < want.size() && (block || i < 3); i++) {
+      Kit k;
+      buildFar(*want[i].second, k);
+      const Cooked c = cook(k.mesh, 128);
+      if (!c.i.empty()) want[i].second->far.commit(c);
+      want[i].second->backdrop = true;
+    }
+  }
+#endif
   void stream(vec3 p, vec3 v, bool block = false) {
 #ifdef __EMSCRIPTEN__
+    if (gLite > 1) scenery(p, block);
     std::vector<Tile *> want;
     vec3 q = p + v * 1.6f;
     for (auto &t : tile) {
@@ -77607,7 +77651,15 @@ static void bootStep() {
     case 0:
       js_on_load_progress(0.06f, "MIXING PAINT");
       saves.open("");
-      if (!saves.held.begun()) R.gfx.setPreset(isMobile ? 1 : 2);
+      if (gLite > 1)
+        R.gfx.setPreset(0);
+      else if (!saves.held.begun())
+        R.gfx.setPreset(isMobile ? 1 : 2);
+      if (gLite) {
+        R.SM = 1024;
+        W.NEAR_R = gLite > 1 ? 90 : 120;
+        W.DROP_R = W.NEAR_R + 30;
+      }
       ink.init();
       R.makeNoise();
       js_on_load_progress(0.14f, "COMPILING SHADERS");
@@ -77707,7 +77759,7 @@ static void tickFrame() {
     clearAllInput();
   }
 
-  float maxW = isMobile ? std::min(R.gfx.maxWidth(), 1280.f) : R.gfx.maxWidth();
+  float maxW = isMobile ? std::min(R.gfx.maxWidth(), gLite > 1 ? 960.f : 1280.f) : R.gfx.maxWidth();
   float baseScale = std::min(1.f, maxW / (float)std::max(1, pw));
   game.frame(dt, 0, pw, ph, baseScale * R.scale);
 }
@@ -77961,6 +78013,7 @@ int main() {
   emscripten_get_element_css_size("#canvas", &cw, &ch);
   double dpr = std::min(2.0, emscripten_get_device_pixel_ratio());
   WasmApp::isMobile = (cw <= 900 || EM_ASM_INT({ return ('ontouchstart' in window || navigator.maxTouchPoints > 0) ? 1 : 0; }) != 0);
+  gLite = EM_ASM_INT({ return window.gridlockLite | 0; });
   WasmApp::pw = std::max(320, (int)(cw * dpr));
   WasmApp::ph = std::max(240, (int)(ch * dpr));
   emscripten_set_canvas_element_size("#canvas", WasmApp::pw, WasmApp::ph);

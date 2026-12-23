@@ -624,6 +624,7 @@
       transition: width 140ms ease-out;
     }
 
+    #boot-retry,
     #boot-error {
       margin-top: 16px;
       padding: 14px;
@@ -632,6 +633,7 @@
       background: var(--bg);
     }
 
+    #boot-retry h2,
     #boot-error h2 {
       margin: 0 0 6px;
       font-family: var(--font-display);
@@ -641,6 +643,7 @@
       color: var(--danger-text);
     }
 
+    #boot-retry p,
     #boot-error p {
       margin: 0 0 12px;
       font-size: 0.92rem;
@@ -892,8 +895,14 @@
           </div>
         </div>
 
+        <div id="boot-retry" class="is-hidden" role="alert">
+          <h2>Your browser closed the game</h2>
+          <p id="boot-retry-msg"></p>
+          <button type="button" class="rail-btn" id="btn-retry">Try light mode</button>
+        </div>
+
         <div id="boot-error" class="is-hidden" role="alert">
-          <h2>Unable to start WebGL2</h2>
+          <h2 id="boot-error-title">Unable to start WebGL2</h2>
           <p id="boot-error-msg">Your browser could not initialize WebGL2 or fetch the WebAssembly module.</p>
           <button type="button" class="rail-btn" id="btn-reload">Reload page</button>
         </div>
@@ -1469,11 +1478,58 @@
         bootStage.textContent = 'LOAD FAILED';
       }
 
+      // Phones close a page that uses too much memory, without a word, and Safari then loads it again and again.
+      // So each run leaves a note of how far it got. A note that was never closed means the last run was cut short:
+      // the next one goes easier on memory, and after that it waits for a tap.
+      const RUN_KEY = 'gridlock_run_v1';
+      const handheld = coarseQuery.matches || /iPhone|iPad|iPod|Android/.test(navigator.userAgent);
+      let run = { open: false, cuts: 0, light: 0, stage: '' };
+      try { run = Object.assign(run, JSON.parse(localStorage.getItem(RUN_KEY) || '{}')); } catch (_) {}
+      function keepRun() {
+        if (!handheld) return;
+        try { localStorage.setItem(RUN_KEY, JSON.stringify(run)); } catch (_) {}
+      }
+      function markRun(stage) {
+        run.stage = stage;
+        run.open = !document.hidden;
+        keepRun();
+      }
+      function startEngine() {
+        window.gridlockLite = handheld ? (run.light ? 2 : 1) : 0;
+        document.getElementById('boot-retry').classList.add('is-hidden');
+        markRun('DOWNLOADING ENGINE');
+        const s = document.createElement('script');
+        s.async = true;
+        s.src = 'gridlock.js?v=9';
+        s.onerror = function () { showBootError('The game could not be downloaded. Check your connection and reload.'); };
+        document.body.appendChild(s);
+        window.setTimeout(function () {  // it has settled
+          if (engineReady) { run.cuts = 0; keepRun(); }
+        }, 120000);
+      }
+      window.addEventListener('pagehide', function () { run.open = false; keepRun(); });
+      window.addEventListener('pageshow', function (ev) { if (ev.persisted) { run.open = true; keepRun(); } });
+      document.addEventListener('visibilitychange', function () {  // a page in the background may be closed at any time, and that is no fault
+        run.open = !document.hidden;
+        keepRun();
+      });
+      canvas.addEventListener('webglcontextlost', function (ev) {
+        ev.preventDefault();
+        if (Module._wasm_save) Module._wasm_save();
+        run.light = 1;
+        keepRun();
+        engineReady = false;
+        bootScreen.classList.remove('is-hidden');
+        document.getElementById('boot-error-title').textContent = 'Graphics stopped';
+        showBootError('The browser took the graphics memory back. Your progress is saved: reload to go on.');
+      });
+
       window.onGridlockLoad = function (pct, label) {
         if (pct < 0) {
           showBootError(label || 'WebGL2 could not start.');
           return;
         }
+        markRun(pct >= 1 ? 'PLAYING' : (label || 'LOADING'));
         const scaled = Math.max(0, Math.min(100, Math.round(20 + pct * 80)));
         bootStage.textContent = label || 'LOADING';
         bootPct.textContent = scaled + '%';
@@ -2200,7 +2256,7 @@
       window.Module = {
         canvas: canvas,
         locateFile: function (path) {
-          return path + '?v=8';
+          return path + '?v=9';
         },
         setStatus: function (text) {
           if (!text || engineReady) return;
@@ -2233,8 +2289,25 @@
           showBootError(String(ev.reason || 'Failed to load WebAssembly module.'));
         }
       });
+
+      if (handheld && run.open) {
+        run.cuts += 1;
+        run.light = 1;
+        keepRun();
+      }
+      if (handheld && run.cuts >= 2) {
+        const at = run.stage;
+        run.cuts = 1;
+        run.open = false;
+        keepRun();
+        bootStage.textContent = 'STOPPED';
+        document.getElementById('boot-retry-msg').textContent = 'It probably ran out of memory (' + at + '). Closing other tabs and apps can help.';
+        document.getElementById('boot-retry').classList.remove('is-hidden');
+        document.getElementById('btn-retry').addEventListener('click', startEngine);
+      } else {
+        startEngine();
+      }
     })();
   </script>
-  <script async src="gridlock.js?v=8"></script>
 </body>
 </html>

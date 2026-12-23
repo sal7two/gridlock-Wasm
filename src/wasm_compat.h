@@ -27,6 +27,7 @@ static bool gWasmHalfFloatRT = false;
 static bool gWasmAniso = false;
 static float gWasmMaxAniso = 1.f;
 static bool gWasmTouchUi = false;
+static int gLite = 0;  // 1 on phones and tablets, whose browsers close a page that asks for much memory; 2 once that has happened
 
 static inline void glDrawBuffer(GLenum buf) { glDrawBuffers(1, &buf); }
 
